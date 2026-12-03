@@ -13,7 +13,9 @@ import pytest
 from custom_components.nhl_api.api import (
     NHLApiClient,
     RateLimit,
+    is_complete_goal_play,
     parse_retry_after,
+    validate_gamecenter,
     validate_payload,
 )
 
@@ -122,6 +124,38 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         await self.client.fetch(PBP_PATH)
         self.assertEqual(self.client.last_error, "")
 
+    async def test_live_fetch_fails_fast_without_retries(self):
+        self.session.get.side_effect = [TimeoutError(), response(data=LANDING)]
+        self.assertIsNone(await self.client.fetch(PATH, timeout=4, retries=0))
+        self.assertEqual(self.session.get.call_count, 1)
+        self.assertEqual(self.session.get.call_args.kwargs["timeout"].total, 4)
+        self.sleep.assert_not_called()
+
+    async def test_failures_are_classified_as_unreachable_or_bad_data(self):
+        for side_effect, unreachable in (
+            (TimeoutError(), True),
+            (response(503), True),
+            (response(404), False),
+            (response(error=ValueError("maintenance HTML")), False),
+            (response(429, headers={"Retry-After": "1"}), False),
+        ):
+            self.cooldown.until = None
+            self.session.get.side_effect = [side_effect]
+            self.assertIsNone(await self.client.fetch(PATH, retries=0))
+            self.assertEqual(self.client.last_failure_unreachable, unreachable)
+
+    async def test_cdn_cache_headers_are_recorded(self):
+        self.session.get.return_value = response(
+            data=LANDING,
+            headers={
+                "Age": "7",
+                "Cache-Control": "no-transform, max-age=18, s-maxage=18",
+            },
+        )
+        await self.client.fetch(PATH)
+        self.assertEqual(self.client.last_cache_age, 7)
+        self.assertEqual(self.client.last_cache_max_age, 18)
+
     async def test_repeated_identical_errors_log_once(self):
         self.session.get.return_value = response(404)
         with patch("custom_components.nhl_api.api._LOGGER.warning") as warning:
@@ -178,8 +212,30 @@ def test_postponed_game_can_have_no_known_start():
     assert validate_payload(SCHEDULE_PATH, data) == data
 
 
-def test_bad_goal_details_cannot_change_baseline():
+def test_one_incomplete_goal_play_does_not_reject_the_feed():
     data = copy.deepcopy(PBP)
     data["plays"][0]["details"] = None
+    assert validate_payload(PBP_PATH, data) == data
+    assert not is_complete_goal_play(data["plays"][0])
+    assert all(is_complete_goal_play(play) for play in data["plays"][1:])
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda play: play.pop("eventId"),
+        lambda play: play["details"].pop("eventOwnerTeamId"),
+        lambda play: play.update(periodDescriptor={"number": 1}),
+        lambda play: play.update(timeInPeriod="9:7"),
+    ],
+)
+def test_partially_published_goal_plays_are_incomplete(change):
+    play = copy.deepcopy(PBP["plays"][0])
+    change(play)
+    assert not is_complete_goal_play(play)
+
+
+def test_landing_payload_requires_scoreboard_fields():
     with pytest.raises(ValueError):
-        validate_payload(PBP_PATH, data)
+        validate_gamecenter({**LANDING, "awayTeam": {"id": 8}})
+    validate_gamecenter(LANDING)

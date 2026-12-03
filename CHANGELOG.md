@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.3.0 — 2026-12-03
+
+Goal-latency and reliability release, validated against Home Assistant 2026.12.0. No entity IDs, unique IDs, or existing `nhl_goal` payload keys change.
+
+### Fixes
+
+- **Support the NHL `OVER` game state.** The NHL now reports `OVER` between `LIVE`/`CRIT` and `FINAL`. Previously an unknown state dropped polling to once an hour and turned goal tracking off, so a game-ending goal such as an overtime winner could be announced about an hour late or, after a schedule refresh, never. `OVER` now polls at the live interval, keeps goal tracking on, keeps the game selected, and is accepted from play-by-play while the scoreboard still says `LIVE`. An unrecognized future state for a game that has started now polls at the live interval instead of hourly.
+- **No more one-minute goal blackouts after a scoring-feed problem.** A failed, lagging, or rejected play-by-play response during live play is retried on the next poll instead of one minute later. Play-by-play that is briefly behind the scoreboard around puck drop is no longer logged as an API error.
+- **A partially published goal play no longer rejects the whole feed.** Goal plays are checked individually. One missing its scoring team or timing yet is skipped and announced once complete; at a midgame join it is baselined like any other existing goal.
+- **A scoreboard failure no longer discards a goal.** If the `landing` request fails but play-by-play succeeds, play-by-play (which has the same scoreboard fields) stands in for it and the refresh succeeds.
+- **Fast retries during live play.** Refresh failures during pregame and live play back off 2 s → 4 s → 8 s → 16 s → 30 s (from the live interval) instead of waiting a full minute. Other failures still retry after one minute.
+- **Honor short rate limits.** After HTTP 429, polling resumes when the `Retry-After` deadline passes rather than waiting at least one minute.
+- **Faster live requests.** During live play each request times out after 4 seconds without retries within the cycle (the next poll is seconds away), and the full season schedule is no longer re-fetched mid-game. The Refresh button still forces a schedule lookup.
+
+### Improvements
+
+- Announce goals from the gamecenter scoring summary when it reports a goal before play-by-play, or while play-by-play is unavailable. Both feeds share NHL event IDs, so each goal fires once. Events include a new `goal_source` key (`play-by-play` or `landing`).
+- Fetch play-by-play together with the scoreboard during pregame, so the first goal after puck drop needs no extra round-trip.
+- Keep diagnostic sensors (error counts, timestamps) updating during consecutive refresh failures.
+- Record the NHL CDN cache age and lifetime per response (debug log and **Download diagnostics**), along with whether the last failure was a rate limit or an unreachable service.
+- On Home Assistant 2026.12 or newer, log timeouts and connection failures at info level via `UpdateFailedUnreachable`.
+- Build device info with the `DeviceInfo` dataclass and mark the team device as a service, matching the manifest's `integration_type`.
+- CI now tests Home Assistant 2026.12.0 and runs an informational job against the latest Home Assistant pre-release to catch 2027.1 changes early.
+
+### Upgrading from 1.2.1
+
+Nothing to do. Update from the Marketplace or HACS and restart Home Assistant. The team device now appears as a service in the device registry. Automations that match `nhl_goal` on specific payload values keep working; the only payload change is the added `goal_source` key.
+
 ## 1.2.1 — 2026-11-06
 
 A faster, leaner live polling path plus release-hardening. No entity IDs, unique IDs, or `nhl_goal` event payload keys change.

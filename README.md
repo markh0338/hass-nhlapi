@@ -4,7 +4,7 @@
 
 Track a single NHL team in Home Assistant, expose schedule and scoreboard data as sensor attributes, and fire `nhl_goal` events for automations when new goals are observed.
 
-Version **1.2.1** targets Home Assistant **2026.11** with the built-in **Marketplace** (HACS brought into Home Assistant core). The Marketplace offers 1.2.1 on Home Assistant **2026.11.0 or newer**; users on 2026.3.0–2026.10 are offered **1.1.1** instead. The code itself remains compatible with **2026.3.0 or newer** (Python 3.14), which the validation workflow continues to test. See [CHANGELOG.md](./CHANGELOG.md) for upgrade notes.
+Version **1.3.0** is validated against Home Assistant **2026.12** and works with the built-in **Marketplace** (HACS brought into Home Assistant core). The Marketplace offers 1.3.0 on Home Assistant **2026.11.0 or newer**; users on 2026.3.0–2026.10 are offered **1.1.1** instead. The code itself remains compatible with **2026.3.0 or newer** (Python 3.14), which the validation workflow continues to test. See [CHANGELOG.md](./CHANGELOG.md) for upgrade notes.
 
 This repository builds on the original `hass-nhlapi` project by JayBlackedOut.
 
@@ -28,7 +28,7 @@ This repository builds on the original `hass-nhlapi` project by JayBlackedOut.
 
 ### HACS (Home Assistant 2026.10 or older)
 
-1. Open HACS and search for `NHL API`. If it is not listed, add this repository as a custom repository with category **Integration**. Users on these versions are offered **1.1.1** rather than 1.2.1.
+1. Open HACS and search for `NHL API`. If it is not listed, add this repository as a custom repository with category **Integration**. Users on these versions are offered **1.1.1** rather than 1.3.0.
 2. Install the integration.
 3. Restart Home Assistant.
 4. Go to **Settings > Devices & Services > Add Integration**.
@@ -47,7 +47,7 @@ This repository builds on the original `hass-nhlapi` project by JayBlackedOut.
 
 Each config entry tracks one team.
 
-An entry tracks one game at a time. For concurrent preseason split-squad games, it prefers LIVE/CRIT over PRE over FUT, keeps its current game among equally ranked live games, and otherwise orders by start time and game ID. It cannot announce both concurrent games.
+An entry tracks one game at a time. For concurrent preseason split-squad games, it prefers LIVE/CRIT/OVER over PRE over FUT, keeps its current game among equally ranked live games, and otherwise orders by start time and game ID. A game that is still live or being decided is never replaced by the next fixture. It cannot announce both concurrent games.
 
 | Field | Required | Type | Description |
 | --- | --- | --- | --- |
@@ -72,15 +72,19 @@ The coordinator adapts its cadence to the tracked game state:
 | Future game on another day | Every 60 minutes | Every 60 minutes |
 | Within 30 minutes of scheduled start (`FUT`) | Every 10 seconds | Every 10 minutes |
 | Pregame (`PRE`) | Every 10 seconds | Every 5 minutes |
-| Live / critical (`LIVE`, `CRIT`) | Configured live scan interval | Every 15 minutes |
+| Live / critical / game over (`LIVE`, `CRIT`, `OVER`) | Configured live scan interval | Not during play; the Refresh button still forces one |
 | Final / official (`FINAL`, `OFF`) | Every 30 seconds during postgame tracking | Every 15 minutes, or when postgame tracking ends |
-| Refresh failure | Retry after 1 minute | Retry after 1 minute |
+| Unrecognized state for a game that has started | Configured live scan interval | Every 60 minutes |
+| Refresh failure while pregame or live | Fast retry: 2 s, 4 s, 8 s, 16 s, then every 30 s (from the live interval) | — |
+| Refresh failure otherwise | Retry after 1 minute | Retry after 1 minute |
+
+During pregame and live play, the scoreboard (`landing`) and scoring feed (`play-by-play`) are fetched together. During live play each request times out after 4 seconds and is not retried within the cycle, because the next poll is only seconds away. If the scoreboard request fails but play-by-play succeeds, play-by-play stands in for the scoreboard, so a goal is never held back by the other endpoint.
 
 A finishing game remains selected until the postgame duration ends and final play-by-play agrees with the scoreboard, with a one-hour maximum if the feed cannot catch up. Postponed, suspended, and cancelled games are excluded. Next-season schedules are requested only when needed and cached for six hours, including unsuccessful lookups.
 
-HTTP 429 responses pause NHL requests across all configured teams until the server’s `Retry-After` deadline; the Refresh button also respects this deadline. Startup and schedule failures retry after one minute. A play-by-play failure preserves the scoreboard and last known goal attributes, marks `goal_feed_available` false, and retries that feed after one minute. Disabling polling in the entry’s system options stops automatic refreshes; manual refresh remains available.
+HTTP 429 responses pause NHL requests across all configured teams until the server’s `Retry-After` deadline, and polling resumes as soon as it passes; the Refresh button also respects this deadline. Startup and schedule failures retry after one minute. A play-by-play failure preserves the scoreboard and last known goal attributes, marks `goal_feed_available` false, and retries that feed on the next poll during live play (after one minute otherwise). A goal play the NHL has published without its details yet is skipped and picked up on a later poll instead of rejecting the whole feed. Disabling polling in the entry’s system options stops automatic refreshes; manual refresh remains available.
 
-The NHL API itself is not updated every second, so very low scan intervals mostly increase local churn rather than surfacing new data faster.
+The NHL serves these endpoints through a CDN with a short cache lifetime (roughly 15–20 seconds outside live play), which bounds how quickly new data can appear. Very low scan intervals mostly increase local churn rather than surfacing new data faster. The current cache age and lifetime are included in **Download diagnostics** (`cdn_cache_age_seconds`, `cdn_cache_max_age_seconds`).
 
 ## Entities
 
@@ -94,6 +98,7 @@ The main sensor state represents the tracked game's status:
 | `PRE` | The game is in pregame. |
 | `LIVE` | The game is live. |
 | `CRIT` | The game is in a critical late-game state reported by the NHL API. |
+| `OVER` | Play has ended but the result is not final yet. Goal tracking continues so a game-ending goal is still announced. |
 | `FINAL` | Final score is posted. |
 | `OFF` | Game is official. |
 | `No Game Scheduled` | No relevant game is currently available to track. |
@@ -103,7 +108,7 @@ Common sensor attributes:
 | Attribute | Type | Description |
 | --- | --- | --- |
 | `game_id` | Integer | NHL game identifier for the tracked matchup. |
-| `game_state` | String | Raw NHL API game state such as `FUT`, `PRE`, `LIVE`, `CRIT`, `FINAL`, or `OFF`. |
+| `game_state` | String | Raw NHL API game state such as `FUT`, `PRE`, `LIVE`, `CRIT`, `OVER`, `FINAL`, or `OFF`. |
 | `next_game_date` | String | Localized game date. |
 | `next_game_time` | String | Localized game time. |
 | `next_game_datetime` | Datetime | Localized game start datetime. |
@@ -120,7 +125,7 @@ Common sensor attributes:
 | `time_remaining` | String | Time remaining in the current period. |
 | `national_broadcasts`, `away_broadcasts`, `home_broadcasts` | List | Broadcast networks grouped by market. |
 
-Goal-related attributes are populated when play-by-play data is available for a live or recently completed game:
+Goal-related attributes describe the most recent goal from play-by-play or the scoring summary for a live or recently completed game:
 
 | Attribute | Type | Description |
 | --- | --- | --- |
@@ -163,7 +168,7 @@ A diagnostic `Refresh` button forces an immediate refresh. If the normal next up
 
 ## Events
 
-The integration fires an `nhl_goal` event each time a newly observed goal is seen in play-by-play data. A game observed before puck drop emits its first goal even when the first LIVE response already contains scoring. When attaching midgame after setup, restart, or reload, existing goals are baselined once the feed catches up, so historical scoring is not replayed. Deduplication is in memory for the tracked game; goal events are not a durable delivery queue. During an outage, newly observed goals are delivered in play order after recovery while the game remains tracked. Corrections to previously seen event IDs update attributes without another announcement. Shootout attempts do not emit `nhl_goal` events; regulation and overtime goals do.
+The integration fires an `nhl_goal` event each time a newly observed goal is seen. Goals come from play-by-play data and from the gamecenter scoring summary, whichever reports a goal first. Both feeds share NHL event IDs, so each goal is announced once. A game observed before puck drop emits its first goal even when the first LIVE response already contains scoring. When attaching midgame after setup, restart, or reload, existing goals are baselined once the feed catches up, so historical scoring is not replayed. Deduplication is in memory for the tracked game; goal events are not a durable delivery queue. During an outage, newly observed goals are delivered in play order after recovery while the game remains tracked. Corrections to previously seen event IDs update attributes without another announcement. Shootout attempts do not emit `nhl_goal` events; regulation and overtime goals do.
 
 Event payload fields include:
 
@@ -175,6 +180,7 @@ Event payload fields include:
 - `goal_team_abbrev`
 - `goal_team_name`
 - `goal_tracked_team`
+- `goal_source` (`play-by-play` or `landing`; added in 1.3.0)
 - `scoring_player_name`
 - `scoring_player_total`
 - `scoring_player_number`
@@ -193,7 +199,7 @@ Event payload fields include:
 - `home_team_abbrev`
 - `away_team_abbrev`
 
-`home_score` and `away_score` use the score recorded on the goal play when the NHL API provides it. If that per-play score is missing, the integration falls back to the latest gamecenter landing score snapshot.
+`home_score` and `away_score` use the score recorded on the goal when the NHL API provides it. If that per-goal score is missing, the integration falls back to the latest gamecenter landing score snapshot. For a goal announced from the scoring summary, `scoring_player_total` and the assist totals come from the summary's season-to-date counts, and `time_remaining` is calculated from the period length (5 minutes for regular-season overtime).
 
 If you track both teams in a matchup, each entry can emit the same scoring play. Filter events by both `team_abbrev` (the configured entry) and `goal_tracked_team: true` for one announcement when your team scores.
 
@@ -209,7 +215,7 @@ logger:
     custom_components.nhl_api: debug
 ```
 
-This integration now logs tracked game changes, state transitions, goal events, refresh cadence changes, and final API request failures with team and game context to make diagnosis easier.
+This integration now logs tracked game changes, state transitions, goal events (including which feed reported them), refresh cadence changes, CDN cache age per response, and final API request failures with team and game context to make diagnosis easier. On Home Assistant 2026.12 or newer, timeouts and connection failures are logged at info level instead of error.
 
 ## Development and release checks
 
@@ -220,7 +226,7 @@ uv run ruff check custom_components tests
 uv run ruff format --check custom_components tests
 ```
 
-The validation workflow tests Home Assistant 2026.3.0, 2026.9.1, 2026.10.2, and 2026.11.0 on Python 3.14 and runs hassfest and HACS validation. Fixture tests cover scoring, lifecycle, rate limits, options/reload, translations, and diagnostics. Before a season release, also observe a live game through pregame, scoring, final, and the next fixture; fixture tests cannot certify upstream API availability. Re-run the suite against the Home Assistant 2026.11 beta or final release before publishing a release that targets it.
+The validation workflow tests Home Assistant 2026.3.0, 2026.9.1, 2026.10.2, 2026.11.0, and 2026.12.0 on Python 3.14, runs an informational job against the latest Home Assistant pre-release (for example the 2027.1 betas), and runs hassfest and HACS validation. Fixture tests cover scoring, lifecycle, rate limits, live-feed failures, options/reload, translations, and diagnostics. Before a season release, also observe a live game through pregame, scoring, final, and the next fixture; fixture tests cannot certify upstream API availability.
 
 ## Additional Docs
 

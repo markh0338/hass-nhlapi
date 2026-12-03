@@ -81,6 +81,12 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         state = self.hass.states.get(entity_id)
         self.assertEqual(state.attributes["game_id"], FUTURE["id"])
+        device = dr.async_get(self.hass).async_get(
+            registry.async_get(entity_id).device_id
+        )
+        self.assertEqual(device.name, "NHL MTL")
+        self.assertEqual(device.sw_version, VERSION)
+        self.assertEqual(device.entry_type, dr.DeviceEntryType.SERVICE)
         self.assertEqual(state.attributes["away_record"], FUTURE["awayTeam"]["record"])
         button_id = registry.async_get_entity_id(
             "button", DOMAIN, f"{DOMAIN}_{entry.entry_id}_refresh"
@@ -186,6 +192,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         data = await diagnostics.async_get_config_entry_diagnostics(self.hass, entry)
         self.assertEqual(data["version"], VERSION)
         self.assertFalse(data["polling_enabled"])
+        self.assertIn("cdn_cache_max_age_seconds", data)
+        self.assertIn("last_failure_unreachable", data)
         self.assertNotIn("name", data)
         self.assertNotIn("entry_id", data)
 
