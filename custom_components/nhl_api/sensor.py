@@ -11,9 +11,9 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_NAME
+from homeassistant.const import CONF_NAME, EntityCategory
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.entity import EntityCategory
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -212,7 +212,7 @@ class NHLSensor(CoordinatorEntity[NHLDataUpdateCoordinator], SensorEntity):
         return super().available and self.coordinator.data is not None
 
     @property
-    def device_info(self) -> dict[str, Any]:
+    def device_info(self) -> DeviceInfo:
         """Return the device for this team's NHL entities."""
         return _device_info(self._team_abbrev)
 
@@ -258,7 +258,7 @@ class NHLDiagnosticSensor(CoordinatorEntity[NHLDataUpdateCoordinator], SensorEnt
         return True
 
     @property
-    def device_info(self) -> dict[str, Any]:
+    def device_info(self) -> DeviceInfo:
         """Return the device for this team's NHL entities."""
         return _device_info(self._team_abbrev)
 

@@ -17,21 +17,40 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import BLOCKED_SCHEDULE_STATES, NHLApiClient, RateLimit, validate_payload
-from .const import DEFAULT_POSTGAME_MINUTES, DOMAIN
+from .api import (
+    BLOCKED_SCHEDULE_STATES,
+    NHLApiClient,
+    RateLimit,
+    is_complete_goal_play,
+    validate_gamecenter,
+    validate_payload,
+)
+from .const import DEFAULT_POSTGAME_MINUTES, DOMAIN, LIVE_API_TIMEOUT_SECONDS
 from .helpers import (
+    chronological_order,
+    elapsed_seconds,
     get_next_season_id,
     get_season_id,
     goal_order,
     goal_strength,
     is_same_local_day,
+    localized_name,
+    period_length_seconds,
+    summary_event_ids,
+    summary_goals,
 )
+
+try:
+    from homeassistant.helpers.update_coordinator import UpdateFailedUnreachable
+except ImportError:  # Home Assistant before 2026.12
+    UpdateFailedUnreachable = UpdateFailed
 
 _LOGGER = logging.getLogger(__name__)
 type NHLConfigEntry = ConfigEntry[NHLDataUpdateCoordinator]
 
 PREGAME_SCAN_INTERVAL = timedelta(seconds=10)
 LIVE_SCAN_INTERVAL = timedelta(seconds=2)
+FAST_ERROR_RETRY_MAX = timedelta(seconds=30)
 SCHEDULE_REFRESH_SAME_DAY = timedelta(minutes=10)
 SCHEDULE_REFRESH_PREGAME = timedelta(minutes=5)
 SCHEDULE_REFRESH_LIVE = timedelta(minutes=15)
@@ -45,9 +64,18 @@ POSTGAME_SCAN_INTERVAL = timedelta(seconds=30)
 POSTGAME_MAX_WAIT = timedelta(hours=1)
 NEXT_SEASON_CACHE_INTERVAL = timedelta(hours=6)
 
+PREGAME_STATES = frozenset({"FUT", "PRE"})
 LIVE_GAME_STATES = frozenset({"LIVE", "CRIT"})
+# OVER: play has ended but the result is not final yet. The deciding goal (for
+# example an overtime winner) is often still reaching play-by-play.
+ENDING_GAME_STATES = frozenset({"OVER"})
+ACTIVE_GAME_STATES = frozenset({*LIVE_GAME_STATES, *ENDING_GAME_STATES})
 POSTGAME_STATES = frozenset({"FINAL", "OFF"})
-GOAL_TRACKING_GAME_STATES = frozenset({*LIVE_GAME_STATES, *POSTGAME_STATES})
+ENDED_GAME_STATES = frozenset({*ENDING_GAME_STATES, *POSTGAME_STATES})
+GOAL_TRACKING_GAME_STATES = frozenset({*ACTIVE_GAME_STATES, *POSTGAME_STATES})
+# Prefetch play-by-play in pregame too, so the first LIVE refresh needs no
+# second round-trip.
+PBP_PREFETCH_STATES = frozenset({"PRE", *GOAL_TRACKING_GAME_STATES})
 
 # Sentinel for "the play-by-play feed has not been fetched this cycle".
 _PBP_UNFETCHED: object = object()
@@ -115,6 +143,8 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         self._retired_game_ids: set[int] = set()
         self._next_schedule_lookup = dt_util.utcnow()
         self._schedule_retry_pending = False
+        self._force_schedule_refresh = False
+        self._last_failure_rate_limited = False
         self._next_season_id: str | None = None
         self._next_season_cache: dict[str, Any] | None = None
         self._next_season_failed = False
@@ -193,7 +223,16 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         self._refresh_tasks.add(task)
         try:
             if not self._shutdown_requested and not self.hass.is_stopping:
+                previous_success = self.last_update_success
                 await super().async_refresh()
+                if (
+                    not previous_success
+                    and not self.last_update_success
+                    and not self._shutdown_requested
+                ):
+                    # Home Assistant skips listeners on consecutive failures;
+                    # keep error counters and timestamps current during outages.
+                    self.async_update_listeners()
         finally:
             self._refresh_tasks.discard(task)
 
@@ -204,6 +243,7 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         self._diagnostic_publish_token += 1
         self._manual_refresh_count += 1
         scheduled_run = self._next_update_utc
+        self._force_schedule_refresh = True
         self._next_schedule_lookup = dt_util.utcnow()
         self._next_pbp_lookup = dt_util.utcnow()
         await self.async_refresh()
@@ -290,11 +330,13 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
             raise
         except Exception as err:
             self._consecutive_refresh_failures += 1
+            self._last_failure_rate_limited = self.api.cooldown.active()
             if isinstance(err, UpdateFailed):
                 raise
             raise UpdateFailed(f"Invalid NHL response: {err}") from err
         else:
             self._consecutive_refresh_failures = 0
+            self._last_failure_rate_limited = False
             return data
         finally:
             self._refresh_count += 1
@@ -305,11 +347,13 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
     @property
     def effective_polling_delta(self) -> timedelta:
         """Expose the actual failure-aware cadence, including cooldown time."""
-        interval = (
-            ERROR_RETRY_INTERVAL
-            if self._consecutive_refresh_failures
-            else self._get_polling_delta()
-        )
+        if not self._consecutive_refresh_failures:
+            interval = self._get_polling_delta()
+        elif self._last_failure_rate_limited:
+            # The cooldown below is the real wait; do not add an error penalty.
+            interval = min(self._get_polling_delta(), ERROR_RETRY_INTERVAL)
+        else:
+            interval = self._get_failure_retry_delta()
         if self._schedule_retry_pending:
             interval = min(
                 interval,
@@ -320,6 +364,26 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         if self.api.cooldown.active():
             interval = max(interval, self.api.cooldown.until - dt_util.utcnow())
         return interval
+
+    def _get_failure_retry_delta(self) -> timedelta:
+        """Back off quickly from fast cadences; never park a live game for a minute."""
+        base = self._get_polling_delta()
+        if base >= ERROR_RETRY_INTERVAL:
+            return ERROR_RETRY_INTERVAL
+        exponent = min(self._consecutive_refresh_failures - 1, 8)
+        return min(base * 2**exponent, max(FAST_ERROR_RETRY_MAX, base))
+
+    def _fetch_kwargs(self) -> dict[str, Any]:
+        """Fail fast during live play; the next poll is only seconds away."""
+        if self._tracked_game_state in ACTIVE_GAME_STATES:
+            return {"timeout": LIVE_API_TIMEOUT_SECONDS, "retries": 0}
+        return {}
+
+    def _fetch_failure(self, message: str) -> UpdateFailed:
+        """Log unreachable-service failures at info level on HA 2026.12+."""
+        if self.api.last_failure_unreachable and not self.api.cooldown.active():
+            return UpdateFailedUnreachable(message)
+        return UpdateFailed(message)
 
     @property
     def last_scheduled_delta(self) -> timedelta:
@@ -344,23 +408,30 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
             return self._build_no_game_sensor_data()
 
         landing_path = f"/gamecenter/{self._game_id}/landing"
+        fetch_kwargs = self._fetch_kwargs()
         # Fetch the scoring feed concurrently with the gamecenter payload when we
-        # are already tracking a live or finished game, so a newly observed goal
+        # are tracking a pregame, live or finished game, so a newly observed goal
         # is surfaced as soon as the feed has it rather than being delayed behind
         # the landing round-trip.
         if (
-            self._tracked_game_state in GOAL_TRACKING_GAME_STATES
+            self._tracked_game_state in PBP_PREFETCH_STATES
             and now_utc >= self._next_pbp_lookup
         ):
             game_landing, pbp = await asyncio.gather(
-                self._async_fetch_json(landing_path),
-                self._async_fetch_json(f"/gamecenter/{self._game_id}/play-by-play"),
+                self._async_fetch_json(landing_path, **fetch_kwargs),
+                self._async_fetch_json(
+                    f"/gamecenter/{self._game_id}/play-by-play", **fetch_kwargs
+                ),
             )
         else:
-            game_landing = await self._async_fetch_json(landing_path)
+            game_landing = await self._async_fetch_json(landing_path, **fetch_kwargs)
             pbp = _PBP_UNFETCHED
         if game_landing is None:
-            raise UpdateFailed(
+            # Play-by-play carries the same scoreboard fields, so a landing
+            # failure need not discard a goal the scoring feed already has.
+            game_landing = self._gamecenter_from_pbp(pbp)
+        if game_landing is None:
+            raise self._fetch_failure(
                 f"Unable to fetch game landing data for game_id={self._game_id}"
             )
 
@@ -387,8 +458,25 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
 
         return NHLSensorData(state=state, attrs=attrs, tracked_game_state=game_state)
 
+    def _gamecenter_from_pbp(self, pbp: Any) -> dict[str, Any] | None:
+        """Use a valid play-by-play payload as the scoreboard when landing fails."""
+        if not isinstance(pbp, dict):
+            return None
+        try:
+            validate_gamecenter(pbp)
+        except (ValueError, TypeError, AttributeError) as err:
+            _LOGGER.debug("Play-by-play cannot replace the scoreboard: %s", err)
+            return None
+        _LOGGER.debug(
+            "Using play-by-play as the scoreboard for team=%s game_id=%s",
+            self.team_abbrev,
+            self._game_id,
+        )
+        return pbp
+
     async def _async_refresh_tracked_game(self, now_utc: datetime) -> None:
         """Only authoritative current-season data can clear the tracked game."""
+        self._force_schedule_refresh = False
         schedule_game, current_schedule_ok = await self._async_get_relevant_game(
             now_utc
         )
@@ -398,7 +486,7 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
             self._schedule_retry_pending = True
             self._next_schedule_lookup = now_utc + ERROR_RETRY_INTERVAL
             if self._game_id is None:
-                raise UpdateFailed("Unable to fetch NHL schedule data")
+                raise self._fetch_failure("Unable to fetch NHL schedule data")
             return
         else:
             self._clear_tracked_game()
@@ -519,7 +607,7 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         now = dt_util.utcnow()
         if state == "PRE":
             return PREGAME_SCAN_INTERVAL
-        if state in LIVE_GAME_STATES:
+        if state in ACTIVE_GAME_STATES:
             return self.live_scan_interval
         if state == "FUT" and self._tracked_game_start is not None:
             until_pregame = self._tracked_game_start - now - timedelta(minutes=30)
@@ -541,6 +629,10 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
             )
         if state is not None:
             self._log_unknown_game_state(state)
+            # A new upstream state for a game already under way must not park
+            # goal detection; keep the live cadence until it is understood.
+            if self._tracked_game_start is not None and self._tracked_game_start <= now:
+                return self.live_scan_interval
         return SCHEDULE_REFRESH_IDLE
 
     def _retain_postgame(self, now: datetime) -> bool:
@@ -553,7 +645,17 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         )
 
     def _should_refresh_schedule(self, now_utc: datetime) -> bool:
-        """Respect schedule deadlines and release games after final reconciliation."""
+        """Respect schedule deadlines and release games after final reconciliation.
+
+        A live game is never interrupted by a schedule walk: the gamecenter
+        payload already reports postponements, and the schedule is consulted
+        again once the game reaches a final state. A manual refresh still forces
+        a lookup.
+        """
+        if self._force_schedule_refresh:
+            return True
+        if self._game_id is not None and self._tracked_game_state in ACTIVE_GAME_STATES:
+            return False
         if self._schedule_retry_pending:
             return now_utc >= self._next_schedule_lookup
         return now_utc >= self._next_schedule_lookup or (
@@ -565,7 +667,7 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         """Return schedule refresh cadence based on current context."""
         if self._game_id is None or self._tracked_game_state is None:
             return SCHEDULE_REFRESH_IDLE
-        if self._tracked_game_state in LIVE_GAME_STATES:
+        if self._tracked_game_state in ACTIVE_GAME_STATES:
             return SCHEDULE_REFRESH_LIVE
         if self._tracked_game_state == "PRE":
             return SCHEDULE_REFRESH_PREGAME
@@ -629,7 +731,7 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
             current_state = current["gameState"]
             if current_state in POSTGAME_STATES:
                 if (
-                    self._tracked_game_state in LIVE_GAME_STATES
+                    self._tracked_game_state in ACTIVE_GAME_STATES
                     or self._retain_postgame(now)
                 ):
                     return current
@@ -639,8 +741,14 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
                 if self._retain_postgame(now):
                     return current
                 self._retired_game_ids.add(current["id"])
+            elif (
+                current_state in ACTIVE_GAME_STATES
+                or self._tracked_game_state in ACTIVE_GAME_STATES
+            ):
+                # Never abandon a game that is still being played or decided.
+                return current
         eligible = [game for game in games if game["id"] not in self._retired_game_ids]
-        for states in (LIVE_GAME_STATES, {"PRE"}):
+        for states in (ACTIVE_GAME_STATES, {"PRE"}):
             active = [game for game in eligible if game["gameState"] in states]
             if active:
                 # Keep the chosen split-squad game stable if it has equal priority.
@@ -663,6 +771,31 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         ]
         return recent[-1] if recent else None
 
+    def _usable_pbp(self, path: str, pbp: Any) -> dict[str, Any] | None:
+        """Return a play-by-play payload only when it can drive goal tracking."""
+        if pbp is None:
+            return None
+        try:
+            validate_payload(path, pbp)
+        except (ValueError, TypeError) as err:
+            self.api.record_error(path, str(err))
+            return None
+        if str(pbp["gameState"]).upper() not in GOAL_TRACKING_GAME_STATES:
+            # Normal for a few seconds around puck drop; retry next cycle.
+            _LOGGER.debug(
+                "Play-by-play for team=%s is behind the scoreboard (state=%s)",
+                self.team_abbrev,
+                pbp["gameState"],
+            )
+            return None
+        return pbp
+
+    def _pbp_retry_delta(self, game_state: str) -> timedelta:
+        """Retry an unusable scoring feed on the next live poll, not a minute later."""
+        if game_state in ACTIVE_GAME_STATES:
+            return self.live_scan_interval
+        return ERROR_RETRY_INTERVAL
+
     async def _async_add_goal_attributes(
         self,
         game_landing: dict[str, Any],
@@ -670,9 +803,14 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         *,
         pbp: Any = _PBP_UNFETCHED,
     ) -> None:
-        """Emit new regulation/OT goals only from a valid, matching feed."""
+        """Emit new regulation/OT goals from whichever feed reports them first.
+
+        Play-by-play is the primary source. Goals in the gamecenter scoring
+        summary that play-by-play has not published yet are announced from the
+        summary. Both feeds share NHL event IDs, so each goal fires once.
+        """
         game_state = game_landing["gameState"].upper()
-        if game_state in {"FUT", "PRE"}:
+        if game_state in PREGAME_STATES:
             self._goal_tracking_initialized = True
         if game_state not in GOAL_TRACKING_GAME_STATES:
             self.goal_feed_available = None
@@ -683,95 +821,140 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         if pbp is _PBP_UNFETCHED:
             pbp = None
             if now >= self._next_pbp_lookup:
-                pbp = await self._async_fetch_json(path)
-        if pbp is not None:
-            try:
-                validate_payload(path, pbp)
-                if pbp["gameState"] not in GOAL_TRACKING_GAME_STATES:
-                    raise ValueError("Play-by-play state is behind the scoreboard")
-            except (ValueError, TypeError) as err:
-                self.api.record_error(path, str(err))
-                pbp = None
-        if pbp is None:
-            if now >= self._next_pbp_lookup:
-                self._next_pbp_lookup = now + ERROR_RETRY_INTERVAL
-            self.goal_feed_available = False
-            attrs.update(self._last_goal_attributes)
-            attrs["goal_feed_available"] = False
-            return
+                pbp = await self._async_fetch_json(path, **self._fetch_kwargs())
+        pbp = self._usable_pbp(path, pbp)
 
         home_team, away_team = game_landing["homeTeam"], game_landing["awayTeam"]
-        roster_map = {player["playerId"]: player for player in pbp["rosterSpots"]}
-        goal_plays = [
-            play
-            for play in pbp["plays"]
-            if play.get("typeDescKey") == "goal"
-            and play["periodDescriptor"]["periodType"] != "SO"
-        ]
-        complete_order = all(
-            isinstance(play.get("sortOrder"), int) for play in goal_plays
-        )
-        goal_plays.sort(
-            key=lambda play: goal_order(play, use_sort_order=complete_order)
-        )
-        # An empty/incomplete feed must not establish a false zero-goal baseline.
-        # When joining midgame, wait until PBP has caught up to the landing score.
-        last_details = goal_plays[-1]["details"] if goal_plays else {}
-        pbp_scores = tuple(
-            pbp.get(team, {}).get("score", last_details.get(score, 0))
-            for team, score in (("homeTeam", "homeScore"), ("awayTeam", "awayScore"))
-        )
-        landing_scores = (home_team.get("score", 0), away_team.get("score", 0))
-        # The deciding shootout point is not a regulation/OT goal play.
-        shootout_point = (
-            game_state in POSTGAME_STATES
-            and game_landing.get("periodDescriptor", {}).get("periodType") == "SO"
-        )
-        missing_plays = not goal_plays and sum(landing_scores) > int(shootout_point)
-        if missing_plays or (
-            not self._goal_tracking_initialized and pbp_scores != landing_scores
-        ):
-            self.goal_feed_available = False
-            attrs.update(self._last_goal_attributes)
-            attrs["goal_feed_available"] = False
-            self._next_pbp_lookup = now + self.live_scan_interval
-            return
-        self.goal_feed_available = True
-        self.last_good_pbp_refresh = now
-        attrs["goal_feed_available"] = True
-        if game_state in POSTGAME_STATES and pbp["gameState"] in POSTGAME_STATES:
-            self._final_pbp_received = pbp_scores == landing_scores
-        if not self._goal_tracking_initialized:
-            self._seen_goal_event_ids.update(
-                str(play["eventId"]) for play in goal_plays
+        roster_map: dict[int, dict[str, Any]] = {}
+        goal_plays: list[dict[str, Any]] = []
+        feed_ok = False
+        if pbp is None:
+            if now >= self._next_pbp_lookup:
+                self._next_pbp_lookup = now + self._pbp_retry_delta(game_state)
+        else:
+            roster_map = {
+                player["playerId"]: player
+                for player in pbp["rosterSpots"]
+                if type(player.get("playerId")) is int
+            }
+            all_goal_plays = [
+                play for play in pbp["plays"] if play.get("typeDescKey") == "goal"
+            ]
+            complete_plays = [
+                play for play in all_goal_plays if is_complete_goal_play(play)
+            ]
+            if len(complete_plays) != len(all_goal_plays):
+                _LOGGER.debug(
+                    "Skipping %s incomplete goal play(s) for team=%s game=%s",
+                    len(all_goal_plays) - len(complete_plays),
+                    self.team_abbrev,
+                    game_landing["id"],
+                )
+            goal_plays = [
+                play
+                for play in complete_plays
+                if play["periodDescriptor"]["periodType"] != "SO"
+            ]
+            complete_order = all(
+                isinstance(play.get("sortOrder"), int) for play in goal_plays
             )
-            self._goal_tracking_initialized = True
-        for play in goal_plays:
-            event_id = str(play["eventId"])
+            goal_plays.sort(
+                key=lambda play: goal_order(play, use_sort_order=complete_order)
+            )
+            # An empty/incomplete feed must not establish a false zero-goal
+            # baseline. When joining midgame, wait until PBP has caught up to the
+            # landing score.
+            last_details = goal_plays[-1]["details"] if goal_plays else {}
+            pbp_scores = tuple(
+                pbp.get(team, {}).get("score", last_details.get(score, 0))
+                for team, score in (
+                    ("homeTeam", "homeScore"),
+                    ("awayTeam", "awayScore"),
+                )
+            )
+            landing_scores = (home_team.get("score", 0), away_team.get("score", 0))
+            # The deciding shootout point is not a regulation/OT goal play.
+            shootout_point = (
+                game_state in ENDED_GAME_STATES
+                and game_landing.get("periodDescriptor", {}).get("periodType") == "SO"
+            )
+            missing_plays = not goal_plays and sum(landing_scores) > int(shootout_point)
+            if missing_plays or (
+                not self._goal_tracking_initialized and pbp_scores != landing_scores
+            ):
+                self._next_pbp_lookup = now + self.live_scan_interval
+            else:
+                feed_ok = True
+                if (
+                    game_state in POSTGAME_STATES
+                    and str(pbp["gameState"]).upper() in POSTGAME_STATES
+                ):
+                    self._final_pbp_received = pbp_scores == landing_scores
+                if not self._goal_tracking_initialized:
+                    self._seen_goal_event_ids.update(
+                        str(play["eventId"])
+                        for play in all_goal_plays
+                        if type(play.get("eventId")) is int
+                    )
+                    self._seen_goal_event_ids.update(summary_event_ids(game_landing))
+                    self._seen_goal_event_ids.update(summary_event_ids(pbp))
+                    self._goal_tracking_initialized = True
+
+        self.goal_feed_available = feed_ok
+        attrs["goal_feed_available"] = feed_ok
+        if feed_ok:
+            self.last_good_pbp_refresh = now
+        if not self._goal_tracking_initialized:
+            attrs.update(self._last_goal_attributes)
+            return
+
+        payloads = [
+            self._build_goal_payload(
+                play, roster_map, home_team, away_team, game_landing
+            )
+            for play in goal_plays
+        ]
+        pbp_event_ids = {str(play["eventId"]) for play in goal_plays}
+        summary_payloads = [
+            self._build_summary_goal_payload(
+                goal, descriptor, roster_map, home_team, away_team, game_landing
+            )
+            for goal, descriptor in summary_goals(game_landing)
+            if str(goal["eventId"]) not in pbp_event_ids
+        ]
+        if summary_payloads:
+            # Stable sort keeps play-by-play order for any tie.
+            payloads = sorted(
+                payloads + summary_payloads,
+                key=lambda payload: chronological_order(
+                    payload["period_number"], payload["time_in_period"]
+                ),
+            )
+
+        for payload in payloads:
+            event_id = str(payload["event_id"])
             if event_id in self._seen_goal_event_ids:
                 continue
             if self._shutdown_requested or self.hass.is_stopping:
                 return
-            payload = self._build_goal_payload(
-                play, roster_map, home_team, away_team, game_landing
-            )
             self._seen_goal_event_ids.add(event_id)
             self.hass.bus.async_fire("nhl_goal", payload)
             _LOGGER.info(
-                "NHL goal team=%s game=%s event=%s scorer=%s",
+                "NHL goal team=%s game=%s event=%s scorer=%s source=%s",
                 self.team_abbrev,
                 game_landing["id"],
                 event_id,
                 payload["scoring_player_name"],
+                payload["goal_source"],
             )
-        if not goal_plays:
-            self._last_goal_attributes = {"goal_tracked_team": False}
-            self._last_goal_event_id = None
+
+        if not payloads:
+            if feed_ok:
+                self._last_goal_attributes = {"goal_tracked_team": False}
+                self._last_goal_event_id = None
             attrs.update(self._last_goal_attributes)
             return
-        latest_goal_payload = self._build_goal_payload(
-            goal_plays[-1], roster_map, home_team, away_team, game_landing
-        )
+        latest_goal_payload = payloads[-1]
         attrs.update(
             {
                 "goal_type": latest_goal_payload.get("goal_type", ""),
@@ -817,75 +1000,80 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
             and key != "goal_feed_available"
         }
 
-    def _build_goal_payload(
+    @staticmethod
+    def _player_name(player: dict[str, Any]) -> str:
+        """Join an NHL player's localized first and last names."""
+        name = (
+            f"{localized_name(player.get('firstName'))} "
+            f"{localized_name(player.get('lastName'))}"
+        ).strip()
+        return name or localized_name(player.get("name"))
+
+    def _goal_team(
         self,
-        play: dict[str, Any],
-        roster_map: dict[int, dict[str, Any]],
+        goal_team_id: Any,
+        home_team: dict[str, Any],
+        away_team: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Return the scoring team's abbreviation and common name."""
+        for team in (home_team, away_team):
+            if goal_team_id == team.get("id"):
+                return (
+                    team.get("abbrev", ""),
+                    team.get("commonName", {}).get("default", ""),
+                )
+        return "", ""
+
+    def _assemble_goal_payload(
+        self,
+        *,
+        source: str,
+        event_id: Any,
+        goal_type: str,
+        goal_team_id: Any,
         home_team: dict[str, Any],
         away_team: dict[str, Any],
         game_landing: dict[str, Any],
+        scorer: tuple[str, Any, Any],
+        assist1: tuple[str, Any, Any],
+        assist2: tuple[str, Any, Any],
+        period: dict[str, Any],
+        time_remaining: str,
+        time_in_period: str,
+        home_score: Any,
+        away_score: Any,
     ) -> dict[str, Any]:
-        """Build a consistent goal payload for entity attributes and HA events."""
-        details = play.get("details", {})
-        goal_team_id = details.get("eventOwnerTeamId")
-
-        goal_team_abbrev = ""
-        goal_team_name = ""
-        if goal_team_id == home_team.get("id"):
-            goal_team_abbrev = home_team.get("abbrev", "")
-            goal_team_name = home_team.get("commonName", {}).get("default", "")
-        elif goal_team_id == away_team.get("id"):
-            goal_team_abbrev = away_team.get("abbrev", "")
-            goal_team_name = away_team.get("commonName", {}).get("default", "")
-
-        scoring_player = roster_map.get(details.get("scoringPlayerId"), {})
-        assist1_player = roster_map.get(details.get("assist1PlayerId"), {})
-        assist2_player = roster_map.get(details.get("assist2PlayerId"), {})
-
-        scoring_player_name = (
-            f"{scoring_player.get('firstName', {}).get('default', '')} "
-            f"{scoring_player.get('lastName', {}).get('default', '')}"
-        ).strip()
-        assist1_player_name = (
-            f"{assist1_player.get('firstName', {}).get('default', '')} "
-            f"{assist1_player.get('lastName', {}).get('default', '')}"
-        ).strip()
-        assist2_player_name = (
-            f"{assist2_player.get('firstName', {}).get('default', '')} "
-            f"{assist2_player.get('lastName', {}).get('default', '')}"
-        ).strip()
-
-        event_id = play.get("eventId")
+        """Build the payload shared by every goal source."""
+        goal_team_abbrev, goal_team_name = self._goal_team(
+            goal_team_id, home_team, away_team
+        )
         try:
             event_id_value = int(event_id) if event_id is not None else None
         except TypeError, ValueError:
             event_id_value = None
-
-        home_score = details.get("homeScore")
-        away_score = details.get("awayScore")
-
         return {
             "team_abbrev": self.team_abbrev,
             "game_id": game_landing.get("id"),
             "event_id": event_id_value,
-            "goal_type": goal_strength(play, game_landing),
+            "goal_type": goal_type,
             "goal_team_id": goal_team_id,
             "goal_team_abbrev": goal_team_abbrev,
             "goal_team_name": goal_team_name,
             "goal_tracked_team": goal_team_abbrev.upper() == self.team_abbrev,
-            "scoring_player_name": scoring_player_name,
-            "scoring_player_total": details.get("scoringPlayerTotal"),
-            "scoring_player_number": scoring_player.get("sweaterNumber"),
-            "assist1_player_name": assist1_player_name,
-            "assist1_player_total": details.get("assist1PlayerTotal"),
-            "assist1_player_number": assist1_player.get("sweaterNumber"),
-            "assist2_player_name": assist2_player_name,
-            "assist2_player_total": details.get("assist2PlayerTotal"),
-            "assist2_player_number": assist2_player.get("sweaterNumber"),
-            "period_number": play.get("periodDescriptor", {}).get("number"),
-            "period_type": play.get("periodDescriptor", {}).get("periodType"),
-            "time_remaining": play.get("timeRemaining") or "",
-            "time_in_period": play.get("timeInPeriod") or "",
+            "goal_source": source,
+            "scoring_player_name": scorer[0],
+            "scoring_player_total": scorer[1],
+            "scoring_player_number": scorer[2],
+            "assist1_player_name": assist1[0],
+            "assist1_player_total": assist1[1],
+            "assist1_player_number": assist1[2],
+            "assist2_player_name": assist2[0],
+            "assist2_player_total": assist2[1],
+            "assist2_player_number": assist2[2],
+            "period_number": period.get("number"),
+            "period_type": period.get("periodType"),
+            "time_remaining": time_remaining,
+            "time_in_period": time_in_period,
             "home_score": (
                 home_score
                 if home_score is not None
@@ -899,6 +1087,119 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
             "home_team_abbrev": home_team.get("abbrev", ""),
             "away_team_abbrev": away_team.get("abbrev", ""),
         }
+
+    def _build_goal_payload(
+        self,
+        play: dict[str, Any],
+        roster_map: dict[int, dict[str, Any]],
+        home_team: dict[str, Any],
+        away_team: dict[str, Any],
+        game_landing: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Build a goal payload from a play-by-play goal play."""
+        details = play.get("details", {})
+
+        def player(key: str, total_key: str) -> tuple[str, Any, Any]:
+            entry = roster_map.get(details.get(key), {})
+            return (
+                self._player_name(entry),
+                details.get(total_key),
+                entry.get("sweaterNumber"),
+            )
+
+        return self._assemble_goal_payload(
+            source="play-by-play",
+            event_id=play.get("eventId"),
+            goal_type=goal_strength(play, game_landing),
+            goal_team_id=details.get("eventOwnerTeamId"),
+            home_team=home_team,
+            away_team=away_team,
+            game_landing=game_landing,
+            scorer=player("scoringPlayerId", "scoringPlayerTotal"),
+            assist1=player("assist1PlayerId", "assist1PlayerTotal"),
+            assist2=player("assist2PlayerId", "assist2PlayerTotal"),
+            period=play.get("periodDescriptor", {}),
+            time_remaining=play.get("timeRemaining") or "",
+            time_in_period=play.get("timeInPeriod") or "",
+            home_score=details.get("homeScore"),
+            away_score=details.get("awayScore"),
+        )
+
+    def _build_summary_goal_payload(
+        self,
+        goal: dict[str, Any],
+        period: dict[str, Any],
+        roster_map: dict[int, dict[str, Any]],
+        home_team: dict[str, Any],
+        away_team: dict[str, Any],
+        game_landing: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Build a goal payload from a gamecenter scoring-summary entry."""
+        abbrev = localized_name(goal.get("teamAbbrev")).upper()
+        team = (
+            home_team
+            if abbrev == str(home_team.get("abbrev", "")).upper()
+            else away_team
+        )
+        goal_team_id = team.get("id")
+        time_in_period = str(goal["timeInPeriod"])
+        remaining = max(
+            0,
+            period_length_seconds(
+                period.get("periodType"), game_landing.get("gameType")
+            )
+            - elapsed_seconds(time_in_period),
+        )
+        assists = [
+            entry for entry in goal.get("assists") or [] if isinstance(entry, dict)
+        ]
+
+        def assist(index: int) -> tuple[str, Any, Any]:
+            if index >= len(assists):
+                return "", None, None
+            entry = assists[index]
+            return (
+                self._player_name(entry),
+                entry.get("assistsToDate"),
+                entry.get(
+                    "sweaterNumber",
+                    roster_map.get(entry.get("playerId"), {}).get("sweaterNumber"),
+                ),
+            )
+
+        strength_play = {
+            "eventId": goal["eventId"],
+            "periodDescriptor": period,
+            "situationCode": goal.get("situationCode", ""),
+            "details": {
+                "eventOwnerTeamId": goal_team_id,
+                "strength": goal.get("strength"),
+            },
+        }
+        return self._assemble_goal_payload(
+            source="landing",
+            event_id=goal["eventId"],
+            goal_type=goal_strength(strength_play, game_landing),
+            goal_team_id=goal_team_id,
+            home_team=home_team,
+            away_team=away_team,
+            game_landing=game_landing,
+            scorer=(
+                self._player_name(goal),
+                goal.get("goalsToDate"),
+                goal.get(
+                    "sweaterNumber",
+                    roster_map.get(goal.get("playerId"), {}).get("sweaterNumber"),
+                ),
+            ),
+            assist1=assist(0),
+            assist2=assist(1),
+            period=period,
+            time_remaining=f"{remaining // 60:02d}:{remaining % 60:02d}",
+            time_in_period=time_in_period,
+            home_score=goal.get("homeScore"),
+            away_score=goal.get("awayScore"),
+        )
 
     def _build_base_attributes(self, game_data: dict[str, Any]) -> dict[str, Any]:
         """Build shared attributes from gamecenter payload."""
@@ -972,10 +1273,10 @@ class NHLDataUpdateCoordinator(DataUpdateCoordinator[NHLSensorData]):
         return f"{date_prefix} {next_game_datetime.strftime(f'{hour}:%M %p')}"
 
     async def _async_fetch_json(
-        self, path: str, *, optional: bool = False
+        self, path: str, *, optional: bool = False, **kwargs: Any
     ) -> dict[str, Any] | None:
         """Keep transport and schema errors out of coordinator state."""
-        return await self.api.fetch(path, optional=optional)
+        return await self.api.fetch(path, optional=optional, **kwargs)
 
     @staticmethod
     def _format_log_datetime(value: datetime | None) -> str:

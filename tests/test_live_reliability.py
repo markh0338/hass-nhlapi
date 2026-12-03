@@ -1,0 +1,361 @@
+"""Goal-latency regressions: OVER state, feed failures, backoff and dual sources."""
+
+import copy
+import json
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import frame
+
+from custom_components.nhl_api import coordinator as module
+from custom_components.nhl_api.const import LIVE_API_TIMEOUT_SECONDS
+
+FIXTURES = Path(__file__).parent / "fixtures"
+LANDING = json.loads((FIXTURES / "landing.json").read_text())
+PBP = json.loads((FIXTURES / "pbp.json").read_text())
+GOALS = PBP["plays"]
+NOW = datetime(2026, 5, 30, 3, tzinfo=UTC)
+GID = LANDING["id"]
+LANDING_PATH = f"/gamecenter/{GID}/landing"
+PBP_PATH = f"/gamecenter/{GID}/play-by-play"
+
+
+def live_pair(landing_state="LIVE", pbp_state="LIVE", goals=7):
+    """Landing/PBP pair where play-by-play holds the first ``goals`` goals."""
+    pbp = copy.deepcopy(PBP)
+    pbp["plays"] = pbp["plays"][:goals]
+    pbp["gameState"] = pbp_state
+    landing = copy.deepcopy(LANDING)
+    landing["gameState"] = landing_state
+    return landing, pbp
+
+
+def summary_period(event_id=1021, team="CAR", time="16:19", number=3, kind="REG"):
+    """A scoring-summary period shaped like the live NHL landing payload."""
+    return {
+        "periodDescriptor": {
+            "number": number,
+            "periodType": kind,
+            "maxRegulationPeriods": 3,
+        },
+        "goals": [
+            {
+                "situationCode": "1551",
+                "eventId": event_id,
+                "strength": "ev",
+                "playerId": 8482093,
+                "firstName": {"default": "Seth"},
+                "lastName": {"default": "Jarvis"},
+                "teamAbbrev": {"default": team},
+                "goalsToDate": 9,
+                "awayScore": 1,
+                "homeScore": 6,
+                "timeInPeriod": time,
+                "assists": [
+                    {
+                        "playerId": 8478427,
+                        "firstName": {"default": "Sebastian"},
+                        "lastName": {"default": "Aho"},
+                        "assistsToDate": 14,
+                        "sweaterNumber": 20,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+class LiveReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.hass = HomeAssistant("/tmp/nhl-live-tests")
+        frame.async_setup(self.hass)
+        self.clock = patch.object(module.dt_util, "utcnow", return_value=NOW).start()
+        patch.object(
+            module, "async_track_point_in_utc_time", return_value=MagicMock()
+        ).start()
+        with patch.object(module, "async_get_clientsession", return_value=MagicMock()):
+            self.c = module.NHLDataUpdateCoordinator(
+                self.hass, "MTL", "Canadiens", timedelta(seconds=2)
+            )
+        self.remove = self.c.async_add_listener(lambda: None)
+        self.fire = patch.object(type(self.hass.bus), "async_fire").start()
+        self.addCleanup(patch.stopall)
+        # Tracking a live game in which the first six goals were already seen.
+        self.c._game_id = GID
+        self.c._tracked_game_state = "LIVE"
+        self.c._tracked_game_start = NOW - timedelta(hours=2)
+        self.c._next_schedule_lookup = NOW - timedelta(minutes=1)
+        self.c._goal_tracking_initialized = True
+        self.c._seen_goal_event_ids = {str(play["eventId"]) for play in GOALS[:6]}
+        self.c.api.fetch = AsyncMock()
+
+    async def asyncTearDown(self):
+        await self.c.async_shutdown()
+        self.remove()
+
+    def serve(self, landing, pbp, schedule=None):
+        async def fetch(path, **kwargs):
+            if "schedule" in path:
+                return schedule
+            return landing if path.endswith("landing") else pbp
+
+        self.c.api.fetch.side_effect = fetch
+
+    def fired_ids(self):
+        return [call.args[1]["event_id"] for call in self.fire.call_args_list]
+
+    # OVER: the state between LIVE/CRIT and FINAL.
+
+    async def test_over_state_fires_ot_winner_and_keeps_live_cadence(self):
+        self.serve(*live_pair("OVER", "OVER"))
+        result = await self.c._async_build_sensor_data(NOW)
+        self.assertEqual(result.state, "OVER")
+        self.assertEqual(self.fired_ids(), [GOALS[-1]["eventId"]])
+        self.assertEqual(self.c._get_polling_delta(), timedelta(seconds=2))
+        self.assertTrue(result.attrs["goal_feed_available"])
+
+    async def test_pbp_ahead_of_landing_is_accepted(self):
+        self.serve(*live_pair("LIVE", "OVER"))
+        await self.c._async_build_sensor_data(NOW)
+        self.assertEqual(self.fired_ids(), [GOALS[-1]["eventId"]])
+
+    async def test_over_game_is_never_replaced_by_the_next_fixture(self):
+        self.c._tracked_game_state = "OVER"
+        games = [
+            {"id": GID, "gameState": "OVER", "startTimeUTC": "2026-05-30T00:00:00Z"},
+            {"id": GID + 1, "gameState": "FUT", "startTimeUTC": "2026-06-01T00:00:00Z"},
+        ]
+        self.assertEqual(self.c._select_game(games, NOW)["id"], GID)
+        # A stale cached schedule still showing LIVE also keeps the game.
+        games[0]["gameState"] = "LIVE"
+        self.assertEqual(self.c._select_game(games, NOW)["id"], GID)
+
+    async def test_over_shootout_point_does_not_block_baseline(self):
+        landing, pbp = live_pair("OVER", "OVER", goals=0)
+        landing["periodDescriptor"] = {"number": 5, "periodType": "SO"}
+        landing["homeTeam"]["score"], landing["awayTeam"]["score"] = 1, 0
+        pbp["homeTeam"], pbp["awayTeam"] = landing["homeTeam"], landing["awayTeam"]
+        self.c._goal_tracking_initialized = False
+        self.serve(landing, pbp)
+        result = await self.c._async_build_sensor_data(NOW)
+        self.assertTrue(result.attrs["goal_feed_available"])
+        self.assertTrue(self.c._goal_tracking_initialized)
+
+    async def test_unknown_state_for_started_game_polls_fast(self):
+        self.c._tracked_game_state = "BRAND_NEW_STATE"
+        self.assertEqual(self.c._get_polling_delta(), timedelta(seconds=2))
+        self.c._tracked_game_start = NOW + timedelta(days=1)
+        self.assertEqual(self.c._get_polling_delta(), timedelta(minutes=60))
+
+    # Scoring-feed failures.
+
+    async def test_pbp_failure_during_live_retries_next_cycle(self):
+        landing, _ = live_pair()
+        self.serve(landing, None)
+        result = await self.c._async_build_sensor_data(NOW)
+        self.assertFalse(result.attrs["goal_feed_available"])
+        self.assertEqual(self.c._next_pbp_lookup, NOW + timedelta(seconds=2))
+
+    async def test_pbp_behind_scoreboard_is_not_an_error_and_retries_fast(self):
+        self.serve(*live_pair("LIVE", "PRE"))
+        await self.c._async_build_sensor_data(NOW)
+        self.assertEqual(self.c._next_pbp_lookup, NOW + timedelta(seconds=2))
+        self.assertNotIn(PBP_PATH, self.c.api.errors)
+
+    async def test_incomplete_goal_play_is_skipped_then_announced(self):
+        landing, pbp = live_pair()
+        del pbp["plays"][6]["details"]["eventOwnerTeamId"]
+        self.serve(landing, pbp)
+        result = await self.c._async_build_sensor_data(NOW)
+        self.assertEqual(self.fire.call_count, 0)
+        self.assertTrue(result.attrs["goal_feed_available"])
+        self.serve(*live_pair())
+        await self.c._async_build_sensor_data(NOW + timedelta(seconds=2))
+        self.assertEqual(self.fired_ids(), [GOALS[-1]["eventId"]])
+
+    async def test_incomplete_play_at_midgame_join_is_baselined(self):
+        landing, pbp = live_pair()
+        del pbp["plays"][6]["details"]["eventOwnerTeamId"]
+        self.c._goal_tracking_initialized = False
+        self.c._seen_goal_event_ids = set()
+        self.serve(landing, pbp)
+        await self.c._async_build_sensor_data(NOW)
+        self.serve(*live_pair())
+        await self.c._async_build_sensor_data(NOW + timedelta(seconds=2))
+        self.assertEqual(self.fire.call_count, 0)
+
+    # Scoreboard failures.
+
+    async def test_landing_failure_uses_pbp_scoreboard_and_fires_goal(self):
+        _, pbp = live_pair()
+        pbp.update(
+            {
+                key: copy.deepcopy(LANDING[key])
+                for key in ("startTimeUTC", "homeTeam", "awayTeam", "summary")
+            }
+        )
+        self.serve(None, pbp)
+        await self.c.async_refresh()
+        self.assertTrue(self.c.last_update_success)
+        self.assertEqual(self.fired_ids(), [GOALS[-1]["eventId"]])
+        self.assertEqual(self.c.data.attrs["home_score"], LANDING["homeTeam"]["score"])
+
+    async def test_live_failures_back_off_quickly_and_cap(self):
+        self.serve(None, None)
+        delays = []
+        for _ in range(6):
+            await self.c.async_refresh()
+            delays.append(self.c.effective_polling_delta.total_seconds())
+        self.assertEqual(delays, [2, 4, 8, 16, 30, 30])
+
+    async def test_non_live_failures_still_retry_after_one_minute(self):
+        self.c._tracked_game_state = "FUT"
+        self.c._tracked_game_start = NOW + timedelta(days=2)
+        self.c._consecutive_refresh_failures = 1
+        self.assertEqual(self.c.effective_polling_delta, timedelta(minutes=1))
+
+    async def test_short_retry_after_is_honored_without_minute_penalty(self):
+        self.c.api.cooldown.until = NOW + timedelta(seconds=3)
+        await self.c.async_refresh()
+        self.assertFalse(self.c.last_update_success)
+        self.assertEqual(self.c.effective_polling_delta, timedelta(seconds=3))
+
+    async def test_transport_failure_raises_unreachable(self):
+        self.c._tracked_game_state = "FUT"
+        self.c._next_schedule_lookup = NOW + timedelta(hours=1)
+        self.c.api.last_failure_unreachable = True
+        self.serve(None, None)
+        with self.assertRaises(module.UpdateFailedUnreachable):
+            await self.c._async_build_sensor_data(NOW)
+        self.c.api.last_failure_unreachable = False
+        with self.assertRaises(module.UpdateFailed) as caught:
+            await self.c._async_build_sensor_data(NOW)
+        if module.UpdateFailedUnreachable is not module.UpdateFailed:
+            self.assertNotIsInstance(caught.exception, module.UpdateFailedUnreachable)
+
+    async def test_listeners_keep_updating_during_consecutive_failures(self):
+        updates = []
+        remove = self.c.async_add_listener(lambda: updates.append(1))
+        self.serve(None, None)
+        for _ in range(3):
+            await self.c.async_refresh()
+        remove()
+        self.assertEqual(len(updates), 3)
+
+    # Live request shape.
+
+    async def test_live_requests_fail_fast_and_skip_schedule_walks(self):
+        self.serve(*live_pair())
+        await self.c._async_build_sensor_data(NOW)
+        calls = self.c.api.fetch.call_args_list
+        self.assertEqual(
+            sorted(call.args[0] for call in calls), [LANDING_PATH, PBP_PATH]
+        )
+        for call in calls:
+            self.assertEqual(call.kwargs["timeout"], LIVE_API_TIMEOUT_SECONDS)
+            self.assertEqual(call.kwargs["retries"], 0)
+
+    async def test_manual_refresh_still_walks_schedule_during_live(self):
+        schedule = {
+            "games": [
+                {
+                    "id": GID,
+                    "gameState": "LIVE",
+                    "startTimeUTC": "2026-05-30T01:00:00Z",
+                }
+            ]
+        }
+        self.serve(*live_pair(), schedule=schedule)
+        await self.c.async_manual_refresh()
+        paths = [call.args[0] for call in self.c.api.fetch.call_args_list]
+        self.assertTrue(any("schedule" in path for path in paths))
+        self.assertFalse(self.c._force_schedule_refresh)
+
+    async def test_pregame_prefetches_pbp_with_landing(self):
+        self.c._tracked_game_state = "PRE"
+        self.c._next_schedule_lookup = NOW + timedelta(minutes=5)
+        self.c._seen_goal_event_ids = set()
+        self.serve(*live_pair())
+        await self.c._async_build_sensor_data(NOW)
+        paths = [call.args[0] for call in self.c.api.fetch.call_args_list]
+        self.assertEqual(sorted(paths), [LANDING_PATH, PBP_PATH])
+        # Puck dropped between polls: goals already in the feed are announced.
+        self.assertEqual(self.fire.call_count, len(GOALS))
+
+    # Scoring summary as a second goal source.
+
+    async def test_summary_goal_fires_before_pbp_and_only_once(self):
+        landing, pbp = live_pair(goals=6)
+        landing["summary"] = {"scoring": [summary_period()]}
+        self.serve(landing, pbp)
+        result = await self.c._async_build_sensor_data(NOW)
+        payload = self.fire.call_args.args[1]
+        self.assertEqual(payload["event_id"], 1021)
+        self.assertEqual(payload["goal_source"], "landing")
+        self.assertEqual(payload["scoring_player_name"], "Seth Jarvis")
+        self.assertEqual(payload["assist1_player_number"], 20)
+        self.assertEqual(payload["goal_team_abbrev"], "CAR")
+        self.assertEqual(payload["time_remaining"], "03:41")
+        self.assertEqual(payload["goal_type"], "EVEN")
+        self.assertEqual(result.attrs["goal_event_id"], 1021)
+        self.serve(*live_pair())
+        await self.c._async_build_sensor_data(NOW + timedelta(seconds=2))
+        self.assertEqual(self.fire.call_count, 1)
+
+    async def test_summary_goal_fires_during_pbp_outage(self):
+        landing, _ = live_pair()
+        landing["summary"] = {"scoring": [summary_period()]}
+        self.serve(landing, None)
+        result = await self.c._async_build_sensor_data(NOW)
+        self.assertEqual(self.fired_ids(), [1021])
+        self.assertFalse(result.attrs["goal_feed_available"])
+
+    async def test_summary_goals_at_midgame_join_are_baselined(self):
+        landing, pbp = live_pair(goals=6)
+        landing["summary"] = {"scoring": [summary_period()]}
+        landing["homeTeam"]["score"] -= 1  # scoreboard matches the six plays
+        self.c._goal_tracking_initialized = False
+        self.c._seen_goal_event_ids = set()
+        self.serve(landing, pbp)
+        await self.c._async_build_sensor_data(NOW)
+        self.assertEqual(self.fire.call_count, 0)
+        self.assertIn("1021", self.c._seen_goal_event_ids)
+
+    async def test_summary_shootout_and_incomplete_entries_are_ignored(self):
+        landing, pbp = live_pair()
+        landing["summary"] = {
+            "scoring": [
+                summary_period(event_id=5000, number=5, kind="SO"),
+                summary_period(event_id=5001, team="XXX"),
+                {"goals": [{"eventId": 5002}]},
+            ]
+        }
+        self.c._seen_goal_event_ids.add(str(GOALS[-1]["eventId"]))
+        self.serve(landing, pbp)
+        await self.c._async_build_sensor_data(NOW)
+        self.assertEqual(self.fire.call_count, 0)
+
+    async def test_playoff_overtime_summary_goal_time_remaining(self):
+        landing, pbp = live_pair()
+        landing["gameType"] = 3
+        landing["summary"] = {
+            "scoring": [
+                summary_period(event_id=2000, time="07:30", number=4, kind="OT")
+            ]
+        }
+        self.serve(landing, pbp)
+        await self.c._async_build_sensor_data(NOW)
+        ot = next(
+            call.args[1]
+            for call in self.fire.call_args_list
+            if call.args[1]["event_id"] == 2000
+        )
+        self.assertEqual(ot["time_remaining"], "12:30")
+        landing["gameType"] = 2
+        self.c._seen_goal_event_ids.discard("2000")
+        self.fire.reset_mock()
+        await self.c._async_build_sensor_data(NOW)
+        self.assertEqual(self.fire.call_args.args[1]["time_remaining"], "00:00")

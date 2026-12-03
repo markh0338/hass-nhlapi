@@ -314,15 +314,14 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.c._tracked_game_state = "LIVE"
         self.c._goal_tracking_initialized = True
         self.c._seen_goal_event_ids = {str(play["eventId"]) for play in GOALS[:-1]}
-        self.c.api.fetch.side_effect = [
-            {"games": [schedule(), schedule(2, "FUT", "2026-06-01T00:00:00Z")]},
-            LANDING,
-            PBP,
-        ]
+        self.c.api.fetch.side_effect = [LANDING, PBP]
         result = await self.c._async_build_sensor_data(NOW)
         self.assertEqual(result.state, "OFF")
         self.assertEqual(self.fire.call_args.args[1]["event_id"], GOALS[-1]["eventId"])
         self.assertTrue(self.c._final_pbp_received)
+        # A live game is never interrupted by a schedule walk.
+        paths = [call.args[0] for call in self.c.api.fetch.call_args_list]
+        self.assertFalse(any("schedule" in path for path in paths))
 
     async def test_live_refresh_fetches_scoring_feed_in_the_same_cycle(self):
         # A game already tracked as live must fetch both the gamecenter landing

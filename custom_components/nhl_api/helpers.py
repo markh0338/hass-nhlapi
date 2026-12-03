@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 
@@ -37,9 +38,87 @@ def goal_order(play: dict[str, Any], *, use_sort_order: bool = True) -> tuple[in
     sort_order = play.get("sortOrder")
     if use_sort_order and isinstance(sort_order, int):
         return sort_order, 0
-    elapsed = str(play.get("timeInPeriod") or "00:00").split(":")
-    seconds = int(elapsed[0]) * 60 + int(elapsed[1])
-    return int(play["periodDescriptor"]["number"]), seconds
+    return int(play["periodDescriptor"]["number"]), elapsed_seconds(
+        play.get("timeInPeriod")
+    )
+
+
+def elapsed_seconds(value: Any) -> int:
+    """Convert an NHL ``MM:SS`` clock value to seconds, treating bad input as 0."""
+    try:
+        minutes, seconds = str(value or "00:00").split(":")
+        return int(minutes) * 60 + int(seconds)
+    except ValueError:
+        return 0
+
+
+def chronological_order(period_number: Any, time_in_period: Any) -> tuple[int, int]:
+    """Order goals from different feeds by period and elapsed time."""
+    number = period_number if isinstance(period_number, int) else 0
+    return number, elapsed_seconds(time_in_period)
+
+
+def period_length_seconds(period_type: Any, game_type: Any) -> int:
+    """Return the scheduled period length; playoff overtime is a full period."""
+    if period_type == "OT" and game_type != 3:
+        return 5 * 60
+    return 20 * 60
+
+
+def summary_goals(
+    landing: dict[str, Any],
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Return complete regulation/overtime goals from a gamecenter scoring summary.
+
+    Each entry is ``(goal, period_descriptor)``. Entries missing anything needed
+    to announce the goal, and shootout attempts, are skipped.
+    """
+    abbrevs = {
+        str(landing.get(key, {}).get("abbrev", "")).upper()
+        for key in ("homeTeam", "awayTeam")
+    }
+    goals = []
+    for period in landing.get("summary", {}).get("scoring", []) or []:
+        descriptor = period.get("periodDescriptor")
+        if not isinstance(descriptor, dict):
+            continue
+        number, period_type = descriptor.get("number"), descriptor.get("periodType")
+        if type(number) is not int or number <= 0 or not isinstance(period_type, str):
+            continue
+        if period_type == "SO":
+            continue
+        for goal in period.get("goals", []) or []:
+            event_id = goal.get("eventId")
+            team = goal.get("teamAbbrev")
+            team = team.get("default") if isinstance(team, dict) else team
+            time_in_period = str(goal.get("timeInPeriod") or "")
+            if (
+                type(event_id) is not int
+                or event_id <= 0
+                or not isinstance(team, str)
+                or team.upper() not in abbrevs
+                or not re.fullmatch(r"\d{2,3}:[0-5]\d", time_in_period)
+            ):
+                continue
+            goals.append((goal, descriptor))
+    return goals
+
+
+def summary_event_ids(landing: dict[str, Any]) -> set[str]:
+    """Return every scoring-summary event ID, complete or not."""
+    return {
+        str(goal["eventId"])
+        for period in landing.get("summary", {}).get("scoring", []) or []
+        for goal in period.get("goals", []) or []
+        if type(goal.get("eventId")) is int and goal["eventId"] > 0
+    }
+
+
+def localized_name(value: Any) -> str:
+    """Return the default text of an NHL localized name object."""
+    if isinstance(value, dict):
+        return str(value.get("default") or "")
+    return str(value or "")
 
 
 def goal_strength(play: dict[str, Any], landing: dict[str, Any]) -> str:

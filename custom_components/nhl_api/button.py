@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import EntityCategory
+from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -40,7 +41,7 @@ class NHLRefreshButton(CoordinatorEntity[NHLDataUpdateCoordinator], ButtonEntity
         self._attr_unique_id = f"{DOMAIN}_{entry.entry_id}_refresh"
 
     @property
-    def device_info(self) -> dict:
+    def device_info(self) -> DeviceInfo:
         """Return the device for this team's NHL entities."""
         return _device_info(self._team_abbrev)
 
