@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.1 — 2026-12-05
+
+- **Live polling never backs off.** Refresh failures during `LIVE`, `CRIT`, or `OVER` no longer widen the poll gap (previously the gap grew to 2 s → 4 s → 8 s → 16 s → 30 s). The next poll stays due on the configured start-to-start live cadence through errors, timeouts, and bad data; only an HTTP 429 rate-limit cooldown pauses polling, which resumes exactly at the server's deadline. Pregame failures still retry quickly (10 s, 20 s, then every 30 s) and all other failures still retry after one minute.
+
+### Upgrading from 1.3.0
+
+Nothing to do. Update from the Marketplace or HACS and restart Home Assistant. No entity IDs, unique IDs, or `nhl_goal` event payload keys change; only the failure-retry cadence during live play changes.
+
 ## 1.3.0 — 2026-12-03
 
 Goal-latency and reliability release, validated against Home Assistant 2026.12.0. No entity IDs, unique IDs, or existing `nhl_goal` payload keys change.
