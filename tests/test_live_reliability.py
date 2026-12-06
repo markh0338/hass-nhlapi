@@ -1,5 +1,6 @@
 """Goal-latency regressions: OVER state, feed failures, backoff and dual sources."""
 
+import asyncio
 import copy
 import json
 import unittest
@@ -107,6 +108,136 @@ class LiveReliabilityTests(unittest.IsolatedAsyncioTestCase):
     def fired_ids(self):
         return [call.args[1]["event_id"] for call in self.fire.call_args_list]
 
+    async def test_midgame_outage_keeps_original_score_boundary(self):
+        self.c._goal_tracking_initialized = False
+        self.c._seen_goal_event_ids.clear()
+        landing, pbp = live_pair()
+        landing["homeTeam"]["score"] -= 1
+        landing["summary"] = {}
+        self.serve(landing, None)
+        await self.c.async_refresh()
+        landing["homeTeam"]["score"] += 1
+        landing["summary"] = {"scoring": [summary_period()]}
+        self.clock.return_value += timedelta(seconds=2)
+        await self.c.async_refresh()
+        self.assertEqual(self.fired_ids(), [1021])
+        self.serve(landing, pbp)
+        self.clock.return_value += timedelta(seconds=2)
+        await self.c.async_refresh()
+        self.assertEqual(self.fired_ids(), [1021])
+        self.assertTrue(self.c._goal_tracking_initialized)
+
+    async def test_matching_headers_do_not_reconcile_missing_goal(self):
+        landing, pbp = live_pair("FINAL", "FINAL", goals=6)
+        landing["summary"] = {}
+        for key in ("homeTeam", "awayTeam"):
+            pbp[key] = landing[key]
+        self.c.postgame_grace = timedelta(0)
+        self.c._next_schedule_lookup = NOW + timedelta(minutes=15)
+        self.serve(landing, pbp)
+        await self.c.async_refresh()
+        self.assertTrue(self.c._retain_postgame(NOW))
+        self.assertFalse(self.c._final_pbp_received)
+        pbp["plays"].append(GOALS[-1])
+        await self.c.async_refresh()
+        self.assertEqual(self.fired_ids(), [1021])
+        self.assertFalse(self.c._retain_postgame(NOW))
+
+    async def test_partial_midgame_list_does_not_replay_late_history(self):
+        self.c._goal_tracking_initialized = False
+        self.c._seen_goal_event_ids.clear()
+        landing, pbp = live_pair()
+        landing["summary"] = {}
+        missing = pbp["plays"].pop(1)
+        for key in ("homeTeam", "awayTeam"):
+            pbp[key] = landing[key]
+        self.serve(landing, pbp)
+        await self.c.async_refresh()
+        self.assertFalse(self.c._goal_tracking_initialized)
+        pbp["plays"].append(missing)
+        await self.c.async_refresh()
+        self.assertTrue(self.c._goal_tracking_initialized)
+        self.assertEqual(self.fired_ids(), [])
+
+    async def test_unreachable_live_game_rechecks_schedule_and_moves_on(self):
+        self.serve(None, None)
+        await self.c.async_refresh()
+        self.assertFalse(self.c._should_refresh_schedule(NOW))
+        self.clock.return_value += timedelta(hours=1)
+        games = [
+            {"id": GID, "gameState": "FINAL", "startTimeUTC": LANDING["startTimeUTC"]},
+            {"id": GID + 1, "gameState": "LIVE", "startTimeUTC": NOW.isoformat()},
+        ]
+        landing, pbp = live_pair()
+        landing["id"] = pbp["id"] = GID + 1
+        self.serve(landing, pbp, {"games": games})
+        await self.c.async_refresh()
+        self.assertTrue(self.c.last_update_success)
+        self.assertEqual(self.c.data.attrs["game_id"], GID + 1)
+        self.assertEqual(self.fired_ids(), [])
+
+    async def test_event_fires_while_other_endpoint_is_still_pending(self):
+        for fast in ("play-by-play", "landing"):
+            with self.subTest(fast=fast):
+                self.fire.reset_mock()
+                self.c._seen_goal_event_ids.discard("1021")
+                landing, pbp = live_pair()
+                landing["summary"] = {"scoring": [summary_period()]}
+                for key in ("homeTeam", "awayTeam", "startTimeUTC"):
+                    pbp[key] = landing[key]
+                release, fired = asyncio.Event(), asyncio.Event()
+                self.fire.side_effect = lambda *_: fired.set()
+
+                async def fetch(path, **kwargs):
+                    if not path.endswith(fast):
+                        await release.wait()
+                    return landing if path.endswith("landing") else pbp
+
+                self.c.api.fetch.side_effect = fetch
+                task = asyncio.create_task(self.c.async_refresh())
+                try:
+                    await asyncio.wait_for(fired.wait(), 1)
+                    self.assertFalse(task.done())
+                finally:
+                    release.set()
+                    await task
+                self.assertEqual(self.fired_ids(), [1021])
+
+    async def test_live_pbp_overrides_stale_landing_state(self):
+        self.serve(*live_pair("PRE", "LIVE"))
+        await self.c.async_refresh()
+        self.assertEqual(self.c.data.state, "LIVE")
+        self.assertEqual(self.fired_ids(), [1021])
+
+    async def test_live_poll_deadline_includes_time_spent_fetching(self):
+        landing, pbp = live_pair()
+
+        async def fetch(path, **kwargs):
+            self.clock.return_value = NOW + timedelta(seconds=1)
+            return landing if path.endswith("landing") else pbp
+
+        self.c.api.fetch.side_effect = fetch
+        await self.c.async_start()
+        await self.c.async_refresh()
+        self.assertEqual(self.c._next_update_utc, NOW + timedelta(seconds=2))
+
+    async def test_wrong_owner_uses_summary_even_with_malformed_metadata(self):
+        landing, pbp = live_pair()
+        pbp["plays"][-1]["details"]["eventOwnerTeamId"] = 999
+        period = summary_period(team="MTL")
+        period["goals"][0].update(assists=1, playerId=[])
+        landing["summary"] = {"scoring": [period]}
+        self.c._seen_goal_event_ids.discard(str(GOALS[-2]["eventId"]))
+        self.serve(landing, pbp)
+        await self.c.async_refresh()
+        self.assertEqual(self.fired_ids(), [GOALS[-2]["eventId"], 1021])
+        payload = self.fire.call_args.args[1]
+        self.assertEqual(payload["goal_team_abbrev"], "MTL")
+        self.assertTrue(payload["goal_tracked_team"])
+        self.assertEqual(payload["assist1_player_name"], "")
+        await self.c.async_refresh()
+        self.assertEqual(self.fire.call_count, 2)
+
     # OVER: the state between LIVE/CRIT and FINAL.
 
     async def test_over_state_fires_ot_winner_and_keeps_live_cadence(self):
@@ -203,13 +334,42 @@ class LiveReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fired_ids(), [GOALS[-1]["eventId"]])
         self.assertEqual(self.c.data.attrs["home_score"], LANDING["homeTeam"]["score"])
 
-    async def test_live_failures_back_off_quickly_and_cap(self):
+    async def test_live_failures_keep_the_live_cadence(self):
+        # Errors and timeouts during live play never widen the gap: the next
+        # poll stays due on the configured start-to-start live cadence.
         self.serve(None, None)
+        await self.c.async_start()
         delays = []
         for _ in range(6):
             await self.c.async_refresh()
             delays.append(self.c.effective_polling_delta.total_seconds())
-        self.assertEqual(delays, [2, 4, 8, 16, 30, 30])
+        self.assertEqual(delays, [2, 2, 2, 2, 2, 2])
+        self.assertEqual(self.c._next_update_utc, NOW + timedelta(seconds=2))
+
+    async def test_slow_live_failure_adds_no_extra_gap(self):
+        # A live request that crawls toward its timeout still schedules the
+        # next poll immediately on completion — never `finished + backoff`.
+        async def fetch(path, **kwargs):
+            if path.endswith("landing"):
+                self.clock.return_value += timedelta(seconds=3.5)
+            return None
+
+        self.c.api.fetch.side_effect = fetch
+        await self.c.async_start()
+        await self.c.async_refresh()
+        self.assertFalse(self.c.last_update_success)
+        self.assertEqual(self.c._next_update_utc, NOW + timedelta(seconds=3.5))
+        self.assertEqual(self.c.effective_polling_delta, timedelta(seconds=2))
+
+    async def test_pregame_failures_still_back_off_and_cap(self):
+        self.c._tracked_game_state = "PRE"
+        self.c._next_schedule_lookup = NOW + timedelta(minutes=5)
+        self.serve(None, None)
+        delays = []
+        for _ in range(5):
+            await self.c.async_refresh()
+            delays.append(self.c.effective_polling_delta.total_seconds())
+        self.assertEqual(delays, [10, 20, 30, 30, 30])
 
     async def test_non_live_failures_still_retry_after_one_minute(self):
         self.c._tracked_game_state = "FUT"
