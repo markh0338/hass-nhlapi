@@ -22,13 +22,8 @@ async def async_get_config_entry_diagnostics(
         "next_update": coordinator._next_update_utc,
         "next_schedule_lookup": coordinator._next_schedule_lookup,
         "cooldown_until": coordinator.api.cooldown.until,
-        "refresh_count": coordinator._refresh_count,
         "refresh_failures": coordinator._consecutive_refresh_failures,
-        "last_failure_rate_limited": coordinator._last_failure_rate_limited,
         "last_failure_unreachable": coordinator.api.last_failure_unreachable,
-        "effective_scan_interval_seconds": (
-            coordinator.last_scheduled_delta.total_seconds()
-        ),
         "cdn_cache_age_seconds": coordinator.api.last_cache_age,
         "cdn_cache_max_age_seconds": coordinator.api.last_cache_max_age,
         "api_last_success": coordinator.api.last_success,

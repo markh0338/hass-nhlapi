@@ -41,7 +41,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         ).start()
         with patch.object(module, "async_get_clientsession", return_value=MagicMock()):
             self.c = module.NHLDataUpdateCoordinator(
-                self.hass, "MTL", "Canadiens", timedelta(seconds=2)
+                self.hass, "MTL", timedelta(seconds=2)
             )
         self.remove = self.c.async_add_listener(lambda: None)
         self.fire = patch.object(type(self.hass.bus), "async_fire").start()
@@ -56,8 +56,6 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         return self.c._build_goal_payload(
             play,
             {p["playerId"]: p for p in PBP["rosterSpots"]},
-            LANDING["homeTeam"],
-            LANDING["awayTeam"],
             LANDING,
         )
 
@@ -93,8 +91,8 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_goal_chronology_and_deduplication(self):
         self.c._goal_tracking_initialized = True
-        await self.c._async_add_goal_attributes(LANDING, {})
-        await self.c._async_add_goal_attributes(LANDING, {})
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
         self.assertEqual(
             [call.args[1]["event_id"] for call in self.fire.call_args_list],
             [103, 399, 472, 604, 110, 901, 1021],
@@ -104,71 +102,61 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         pbp = copy.deepcopy(PBP)
         pbp["plays"] = pbp["plays"][:5]
         self.c._goal_tracking_initialized = True
-        self.c.api.fetch.return_value = pbp
         attrs = {}
-        await self.c._async_add_goal_attributes(LANDING, attrs)
+        self.c._add_goal_attributes(LANDING, attrs, pbp=pbp)
         self.assertEqual(attrs["goal_event_id"], 110)
         del pbp["plays"][0]["sortOrder"]
         pbp["plays"].reverse()
         attrs = {}
-        await self.c._async_add_goal_attributes(LANDING, attrs)
+        self.c._add_goal_attributes(LANDING, attrs, pbp=pbp)
         self.assertEqual(attrs["goal_event_id"], 110)
 
     async def test_pregame_then_first_goal(self):
-        await self.c._async_add_goal_attributes({**LANDING, "gameState": "PRE"}, {})
-        await self.c._async_add_goal_attributes({**LANDING, "gameState": "LIVE"}, {})
+        self.c._add_goal_attributes({**LANDING, "gameState": "PRE"}, {}, pbp=None)
+        self.c._add_goal_attributes({**LANDING, "gameState": "LIVE"}, {}, pbp=PBP)
         self.assertEqual(self.fire.call_count, len(GOALS))
 
     async def test_midgame_start_baselines_history(self):
-        await self.c._async_add_goal_attributes(LANDING, {})
-        await self.c._async_add_goal_attributes(LANDING, {})
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
         self.assertEqual(self.fire.call_count, 0)
 
     async def test_malformed_and_wrong_game_pbp_do_not_initialize(self):
         for value in ({}, {**PBP, "id": 123}):
-            self.c.api.fetch.return_value = value
             attrs = {}
-            await self.c._async_add_goal_attributes(LANDING, attrs)
+            self.c._add_goal_attributes(LANDING, attrs, pbp=value)
             self.assertFalse(self.c._goal_tracking_initialized)
             self.assertFalse(attrs["goal_feed_available"])
             self.clock.return_value += timedelta(minutes=1)
-        self.c.api.fetch.return_value = PBP
-        await self.c._async_add_goal_attributes(LANDING, {})
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
         self.assertEqual(self.fire.call_count, 0)
 
     async def test_empty_lagging_pbp_does_not_baseline_history(self):
-        self.c.api.fetch.return_value = {**PBP, "plays": []}
-        await self.c._async_add_goal_attributes(LANDING, {})
+        self.c._add_goal_attributes(LANDING, {}, pbp={**PBP, "plays": []})
         self.assertFalse(self.c._goal_tracking_initialized)
         self.clock.return_value += timedelta(seconds=2)
-        self.c.api.fetch.return_value = PBP
-        await self.c._async_add_goal_attributes(LANDING, {})
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
         self.assertEqual(self.fire.call_count, 0)
 
     async def test_pbp_outage_preserves_score_and_catches_up(self):
         self.c._goal_tracking_initialized = True
-        self.c.api.fetch.return_value = None
         attrs = {"home_score": 6}
-        await self.c._async_add_goal_attributes(LANDING, attrs)
+        self.c._add_goal_attributes(LANDING, attrs, pbp=None)
         self.assertEqual(attrs["home_score"], 6)
         self.assertFalse(attrs["goal_feed_available"])
-        self.c.api.fetch.return_value = PBP
-        await self.c._async_add_goal_attributes(LANDING, {})
-        self.assertEqual(self.c.api.fetch.call_count, 1)
-        self.clock.return_value += timedelta(minutes=1)
-        await self.c._async_add_goal_attributes(LANDING, {})
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
         self.assertEqual(self.fire.call_count, 7)
 
     async def test_empty_pbp_keeps_last_goal_even_when_header_scores_match(self):
-        await self.c._async_add_goal_attributes(LANDING, {})
-        self.c.api.fetch.return_value = {
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
+        pbp = {
             **PBP,
             "plays": [],
             "homeTeam": LANDING["homeTeam"],
             "awayTeam": LANDING["awayTeam"],
         }
         attrs = {}
-        await self.c._async_add_goal_attributes(LANDING, attrs)
+        self.c._add_goal_attributes(LANDING, attrs, pbp=pbp)
         self.assertFalse(attrs["goal_feed_available"])
         self.assertEqual(attrs["goal_event_id"], GOALS[-1]["eventId"])
         self.assertEqual(self.fire.call_count, 0)
@@ -178,14 +166,14 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         landing["periodDescriptor"] = {"number": 5, "periodType": "SO"}
         landing["homeTeam"]["score"] = 1
         landing["awayTeam"]["score"] = 0
-        self.c.api.fetch.return_value = {
+        pbp = {
             **PBP,
             "plays": [],
             "homeTeam": landing["homeTeam"],
             "awayTeam": landing["awayTeam"],
         }
         attrs = {}
-        await self.c._async_add_goal_attributes(landing, attrs)
+        self.c._add_goal_attributes(landing, attrs, pbp=pbp)
         self.assertTrue(attrs["goal_feed_available"])
         self.assertTrue(self.c._final_pbp_received)
         self.assertEqual(self.fire.call_count, 0)
@@ -210,35 +198,32 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_corrections_do_not_reannounce_and_retracted_goals_stay_seen(self):
         self.c._goal_tracking_initialized = True
-        await self.c._async_add_goal_attributes(LANDING, {})
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
         self.fire.reset_mock()
         pbp = copy.deepcopy(PBP)
         pbp["plays"][-1]["details"]["scoringPlayerId"] = GOALS[0]["details"][
             "scoringPlayerId"
         ]
-        self.c.api.fetch.return_value = pbp
         attrs = {}
-        await self.c._async_add_goal_attributes(LANDING, attrs)
+        self.c._add_goal_attributes(LANDING, attrs, pbp=pbp)
         self.assertEqual(attrs["scoring_player_name"], "Taylor Hall")
-        self.c.api.fetch.return_value = {**PBP, "plays": PBP["plays"][:-1]}
-        await self.c._async_add_goal_attributes(LANDING, {})
-        self.c.api.fetch.return_value = PBP
-        await self.c._async_add_goal_attributes(LANDING, {})
+        self.c._add_goal_attributes(
+            LANDING, {}, pbp={**PBP, "plays": PBP["plays"][:-1]}
+        )
+        self.c._add_goal_attributes(LANDING, {}, pbp=PBP)
         self.assertEqual(self.fire.call_count, 0)
 
     async def test_more_than_32_goals_do_not_replay(self):
         self.c._goal_tracking_initialized = True
         plays = [{**GOALS[0], "eventId": i, "sortOrder": i} for i in range(1, 35)]
-        self.c.api.fetch.return_value = {**PBP, "plays": plays}
         for _ in range(3):
-            await self.c._async_add_goal_attributes(LANDING, {})
+            self.c._add_goal_attributes(LANDING, {}, pbp={**PBP, "plays": plays})
         self.assertEqual(self.fire.call_count, 34)
 
     async def test_shootout_attempts_do_not_emit_goal_events(self):
         self.c._goal_tracking_initialized = True
         play = {**GOALS[0], "periodDescriptor": {"number": 5, "periodType": "SO"}}
-        self.c.api.fetch.return_value = {**PBP, "plays": [play]}
-        await self.c._async_add_goal_attributes(LANDING, {})
+        self.c._add_goal_attributes(LANDING, {}, pbp={**PBP, "plays": [play]})
         self.assertEqual(self.fire.call_count, 0)
 
     async def test_no_speculative_next_season_for_relevant_game(self):
@@ -257,11 +242,14 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.api.fetch.call_count, 1)
         self.assertEqual(self.c._next_schedule_lookup, NOW + timedelta(minutes=1))
 
-    async def test_next_season_failure_is_cached(self):
-        self.c.api.fetch.side_effect = [{"games": []}, None, {"games": []}]
-        await self.c._async_get_relevant_game(NOW)
-        await self.c._async_get_relevant_game(NOW + timedelta(hours=1))
-        self.assertEqual(self.c.api.fetch.call_count, 3)
+    async def test_missing_next_season_releases_a_finished_game(self):
+        self.c._game_id = 2025030315
+        self.c._tracked_game_state = "OFF"
+        self.c._postgame_started = NOW - timedelta(hours=2)
+        self.c._final_pbp_received = True
+        self.c.api.fetch.side_effect = [{"games": [schedule()]}, None]
+        game, ok = await self.c._async_get_relevant_game(NOW)
+        self.assertEqual((game, ok), (None, True))
         self.assertTrue(self.c.api.fetch.call_args_list[1].kwargs["optional"])
 
     async def test_current_terminal_game_retained_and_released(self):
@@ -331,7 +319,6 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.c._tracked_game_start = NOW
         self.c._goal_tracking_initialized = True
         self.c._next_schedule_lookup = NOW + timedelta(minutes=15)
-        self.c._next_pbp_lookup = NOW
         self.c.api.fetch.side_effect = [
             copy.deepcopy(LANDING),
             copy.deepcopy(PBP),
@@ -352,9 +339,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         await self.c.async_start()
         self.assertEqual(self.c._next_update_utc, NOW + timedelta(minutes=1))
         self.c._async_build_sensor_data.side_effect = None
-        self.c._async_build_sensor_data.return_value = module.NHLSensorData(
-            "LIVE", {}, "LIVE"
-        )
+        self.c._async_build_sensor_data.return_value = module.NHLSensorData("LIVE", {})
         self.c._tracked_game_state = "LIVE"
         await self.c.async_refresh()
         self.assertEqual(self.c._next_update_utc, NOW + timedelta(seconds=2))
@@ -392,14 +377,13 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
                 return PBP
 
         self.c._goal_tracking_initialized = True
-        self.c._async_build_sensor_data = AsyncMock(side_effect=lambda now: None)
+        self.c._game_id = LANDING["id"]
+        self.c._tracked_game_state = "LIVE"
 
-        async def build(now):
-            await self.c._async_add_goal_attributes(LANDING, {})
-            return module.NHLSensorData("OFF", {}, "OFF")
+        async def endpoints(path, **kwargs):
+            return LANDING if path.endswith("landing") else await fetch(path)
 
-        self.c._async_build_sensor_data = build
-        self.c.api.fetch = fetch
+        self.c.api.fetch = endpoints
         task = asyncio.create_task(self.c.async_refresh())
         await entered.wait()
         await self.c.async_shutdown()
@@ -421,7 +405,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_manual_refresh_preserves_deadline_and_cooldown(self):
         self.c._async_build_sensor_data = AsyncMock(
-            return_value=module.NHLSensorData("FUT", {}, "FUT")
+            return_value=module.NHLSensorData("FUT", {})
         )
         await self.c.async_start()
         self.c._schedule_next_update(NOW, deadline=NOW + timedelta(seconds=5))
@@ -441,7 +425,6 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.c._tracked_game_start = NOW
         self.c._goal_tracking_initialized = True
         self.c._next_schedule_lookup = NOW + timedelta(minutes=15)
-        self.c._next_pbp_lookup = NOW
         self.c.api.fetch.side_effect = [
             copy.deepcopy(LANDING),
             copy.deepcopy(PBP),
@@ -455,19 +438,12 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.c._seen_goal_event_ids), len(GOALS))
         self.assertEqual(len(self.c._refresh_tasks), 0)
 
-    async def test_effective_interval_is_recorded_when_scheduling(self):
-        # Before the first schedule, the diagnostic falls back to the live
-        # effective cadence; once scheduled it reflects the applied gap.
-        self.assertIsNone(self.c._last_scheduled_delta)
-        self.assertEqual(self.c.last_scheduled_delta, self.c.effective_polling_delta)
-
+    async def test_next_update_follows_effective_cadence(self):
         await self.c.async_start()
         self.assertEqual(self.c._next_update_utc, NOW + timedelta(minutes=60))
-        self.assertEqual(self.c.last_scheduled_delta, timedelta(minutes=60))
-
         self.c._tracked_game_state = "LIVE"
         self.c._schedule_next_update(NOW)
-        self.assertEqual(self.c.last_scheduled_delta, timedelta(seconds=2))
+        self.assertEqual(self.c._next_update_utc, NOW + timedelta(seconds=2))
 
     async def test_season_rollover_and_pregame_polling(self):
         for month, year in [(8, "20252026"), (9, "20262027"), (12, "20262027")]:

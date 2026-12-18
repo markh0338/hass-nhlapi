@@ -4,7 +4,7 @@
 
 Track a single NHL team in Home Assistant, expose schedule and scoreboard data as sensor attributes, and fire `nhl_goal` events for automations when new goals are observed.
 
-Version **1.3.1** is validated against Home Assistant **2026.12** and works with the built-in **Marketplace** (HACS brought into Home Assistant core). The Marketplace offers 1.3.1 on Home Assistant **2026.11.0 or newer**; users on 2026.3.0–2026.10 are offered **1.1.1** instead. The code itself remains compatible with **2026.3.0 or newer** (Python 3.14), which the validation workflow continues to test. See [CHANGELOG.md](./CHANGELOG.md) for upgrade notes.
+The integration has been tested on Home Assistant **2026.12** and the **2027.1.0.dev0** development build. The final 2027.1 release is pending verification. Marketplace installation requires Home Assistant **2026.11.0 or newer**. See [CHANGELOG.md](./CHANGELOG.md) for upgrade notes.
 
 This repository builds on the original `hass-nhlapi` project by JayBlackedOut.
 
@@ -28,7 +28,7 @@ This repository builds on the original `hass-nhlapi` project by JayBlackedOut.
 
 ### HACS (Home Assistant 2026.10 or older)
 
-1. Open HACS and search for `NHL API`. If it is not listed, add this repository as a custom repository with category **Integration**. Users on these versions are offered **1.1.1** rather than 1.3.1.
+1. Open HACS and search for `NHL API`. If it is not listed, add this repository as a custom repository with category **Integration**. Users on these versions are offered **1.1.1** rather than 1.4.0.
 2. Install the integration.
 3. Restart Home Assistant.
 4. Go to **Settings > Devices & Services > Add Integration**.
@@ -54,7 +54,6 @@ An entry tracks one game at a time. For concurrent preseason split-squad games, 
 | `team_abbrev` | Yes | String | NHL team selected from the config-flow dropdown. The integration stores and emits the uppercase abbreviation shown in [teams.md](./teams.md). |
 | `name` | No | String | Friendly name for the primary sensor. Defaults to `NHL Sensor`. |
 | `scan_interval` | No | Integer | Live polling interval in seconds. The integration enforces a minimum of `2` seconds. |
-
 | `postgame_minutes` | No | Integer | Continue tracking a completed game for 0–60 minutes; default `15`. Final play-by-play reconciliation may extend this to one hour. |
 
 Change the name, live interval, and postgame duration through **Settings > Devices & Services > NHL API > Configure**. Saving options reloads the entry and preserves existing entity IDs. Each team can be configured once.
@@ -70,24 +69,24 @@ The coordinator adapts its cadence to the tracked game state:
 | No relevant game found | Every 60 minutes | Every 60 minutes |
 | Future game later today | Every 10 minutes | Every 10 minutes |
 | Future game on another day | Every 60 minutes | Every 60 minutes |
-| Within 30 minutes of scheduled start (`FUT`) | Every 10 seconds | Every 10 minutes |
-| Pregame (`PRE`) | Every 10 seconds | Every 5 minutes |
+| Within 30 minutes of scheduled start (`FUT`) | Every 10 seconds, then live cadence from scheduled start | Every 10 minutes |
+| Pregame (`PRE`) | Every 10 seconds, then live cadence from scheduled start | Every 5 minutes |
 | Live / critical / game over (`LIVE`, `CRIT`, `OVER`) | Configured live scan interval, measured start-to-start | During a sustained gamecenter outage (15 minutes), or on manual refresh |
-| Final / official (`FINAL`, `OFF`) | Every 30 seconds during postgame tracking | Every 15 minutes, or when postgame tracking ends |
+| Final / official (`FINAL`, `OFF`) | Live cadence for up to a minute while scoring is incomplete, then every 30 seconds | Every 15 minutes, or when postgame tracking ends |
 | Unrecognized state for a game that has started | Configured live scan interval | Every 60 minutes |
 | Refresh failure while live / critical / game over | Keeps the live cadence, start-to-start; only a rate-limit cooldown pauses it | — |
-| Refresh failure while pregame | Fast retry: 10 s, 20 s, then every 30 s | — |
+| Refresh failure before scheduled start during pregame | Keeps the 10 second pregame cadence | — |
 | Refresh failure otherwise | Retry after 1 minute | Retry after 1 minute |
 
 During pregame and live play, the scoreboard (`landing`) and scoring feed (`play-by-play`) are fetched together with a four-second timeout and no in-cycle retry. Once tracking is established, the first usable response can fire a goal while the other request is still pending. Polls do not overlap. Live play-by-play can supply the scoreboard when landing fails or still shows pregame.
 
-While a game is live, critical, or game over, the next poll is always scheduled on the configured start-to-start cadence — two seconds by default — even when a refresh fails, times out, or returns bad data; errors never widen the poll gap. The only exception is an HTTP 429 rate-limit cooldown, which pauses polling until the server's deadline passes.
+Live polls target **two seconds start-to-start** by default. A request that takes longer delays the next poll, which starts as soon as the refresh finishes. Live failures don't add a backoff delay.
 
-A finishing game remains selected until the postgame duration ends, play-by-play is final, and the distinct regulation and overtime goals account for each team's score. A deciding shootout point is excluded. If the feeds cannot catch up, tracking is extended up to one hour. Postponed, suspended, and cancelled games are excluded. Next-season schedules are requested only when needed and cached for six hours, including unsuccessful lookups.
+A finishing game remains selected until the postgame duration ends, play-by-play is final, and the distinct regulation and overtime goals account for each team's score. A deciding shootout point is excluded. If the feeds cannot catch up, tracking is extended up to one hour. Postponed, suspended, and cancelled games are excluded. The next season's schedule is requested only when the current season has nothing relevant left.
 
-HTTP 429 responses pause NHL requests across all configured teams until the server’s `Retry-After` deadline, and polling resumes as soon as it passes; the Refresh button also respects this deadline. Startup and schedule failures retry after one minute. A play-by-play failure preserves the scoreboard and last known goal attributes, marks `goal_feed_available` false, and retries that feed on the next poll during live play (after one minute otherwise). A goal play the NHL has published without its details yet is skipped and picked up on a later poll instead of rejecting the whole feed. Disabling polling in the entry’s system options stops automatic refreshes; manual refresh remains available.
+HTTP 429 responses pause NHL requests across all configured teams until the server’s `Retry-After` deadline. The Refresh button respects this deadline. Startup and schedule failures normally retry after one minute. A play-by-play failure preserves the scoreboard, marks `goal_feed_available` false, and retries that feed on the next game poll. Incomplete goals are checked again on subsequent polls. Disabling polling in the entry’s system options stops automatic refreshes; manual refresh remains available.
 
-The NHL serves these endpoints through a CDN with a short cache lifetime (roughly 15–20 seconds outside live play), which bounds how quickly new data can appear. Very low scan intervals mostly increase local churn rather than surfacing new data faster. The current cache age and lifetime are included in **Download diagnostics** (`cdn_cache_age_seconds`, `cdn_cache_max_age_seconds`).
+**Will the goal horn beat TV?** That depends on the broadcast delay and when the NHL publishes the goal. The integration fires on the first usable goal record with an NHL event ID. Use the event payload directly in automations: it can arrive before the scoreboard sensor updates. **Download diagnostics** includes the latest response’s cache age and lifetime (`cdn_cache_age_seconds`, `cdn_cache_max_age_seconds`).
 
 ## Entities
 
@@ -145,27 +144,15 @@ Goal-related attributes describe the most recent goal from play-by-play or the s
 
 ### Diagnostic Entities
 
-The integration also exposes diagnostic sensors for refresh timing and API health:
+The integration also exposes diagnostic sensors for API health:
 
-- `Configured Live Scan Interval`
-- `Effective Scan Interval`
-- `Next Schedule Lookup`
-- `Next Update`
-- `Last Refresh Started`
-- `Last Refresh Duration`
-- `Observed Refresh Interval`
-- `Refresh Count`
-- `Goals Seen Count`
-- `API Last Success`
+- `Goal Feed Available`
 - `API Last Error`
 - `API Error Count`
 - `API Timeout Count`
-- `Last Attempt`
-- `Last Good Game Refresh`
-- `Goal Feed Available`
-- `Last Good Goal Refresh`
+- `API Last Success` (disabled by default)
 
-Most timing and counter sensors are disabled by default for new entities. Existing enabled/disabled choices are preserved. Enabled diagnostics publish whenever their underlying runtime value changes, so timestamps and counters reflect the actual polling cadence. Download a runtime snapshot from the integration’s **Download diagnostics** menu for support.
+Download a runtime snapshot from the integration’s **Download diagnostics** menu for support. It includes the polling schedule, cooldowns, CDN cache age, goals seen, and recent API errors.
 
 A diagnostic `Refresh` button forces an immediate refresh. If the normal next update is sooner than the newly computed cadence, that earlier next update is preserved; if the refresh discovers a more urgent state such as `LIVE`, the coordinator keeps the sooner urgent cadence.
 
@@ -229,7 +216,7 @@ uv run ruff check custom_components tests
 uv run ruff format --check custom_components tests
 ```
 
-The validation workflow tests Home Assistant 2026.3.0, 2026.9.1, 2026.10.2, 2026.11.0, and 2026.12.0 on Python 3.14, runs an informational job against the latest Home Assistant pre-release (for example the 2027.1 betas), and runs hassfest and HACS validation. Fixture tests cover scoring, lifecycle, rate limits, live-feed failures, options/reload, translations, and diagnostics. Before a season release, also observe a live game through pregame, scoring, final, and the next fixture; fixture tests cannot certify upstream API availability.
+The validation workflow tests Home Assistant 2026.3.0, 2026.9.1, 2026.10.2, 2026.11.0, and 2026.12.0 on Python 3.14. An informational job targets 2027.1, using Core dev until a matching build is available on PyPI. The workflow also runs hassfest and HACS validation. Fixture tests cover scoring, lifecycle, rate limits, live-feed failures, options/reload, translations, and diagnostics.
 
 ## Additional Docs
 

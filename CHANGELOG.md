@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.4.0 — 2026-12-18
+
+Live-polling reliability and cleanup release, tested on Home Assistant 2026.3.0, 2026.12.x and the 2027.1 development build (the final 2027.1 release is not out yet). `nhl_goal` payload keys, the main sensor, entity IDs and the Refresh button are unchanged.
+
+### Fixes
+
+- **Fast polling starts at puck drop.** A game still reported as pregame at its scheduled start now polls at the live interval, so the first goal is not delayed.
+- **A late game-ending goal is no longer missed after `FINAL`.** Polling stays at the live interval for up to one minute after `FINAL` while the goal count is still incomplete.
+- **A restart mid-game cannot replay old goals.** When Home Assistant restarts during a game, existing goals are recorded from both feeds before any early goal is announced.
+- **Goals fire from partial data.** The first usable feed can announce a goal while the other request is still pending, including when the scoreboard request fails and the cached scoreboard is used.
+- **A failed schedule lookup can no longer speed up live polling.**
+- **Offseason:** a finished game is released when next season's schedule is not yet published, instead of being re-polled every minute.
+
+### Changes
+
+- **Removed 13 diagnostic sensors** that duplicated **Download diagnostics**: Last Good Goal Refresh, Configured/Effective/Observed Scan Interval, Next Schedule Lookup, Next Update, Last Refresh Started/Duration, Refresh Count, Goals Seen Count, Last Attempt, Last Good Game Refresh and Manual Refresh Count. All were disabled by default. If you enabled any, delete the leftover "no longer provided" entities from the entity registry. Goal Feed Available, API Last Error/Error Count/Timeout Count and API Last Success remain.
+- Pregame failures keep the 10 second cadence instead of backing off to 30 seconds. Other failures still retry after one minute.
+- About 17% less integration code.
+
+### Upgrading from 1.3.1
+
+Update from the Marketplace or HACS and restart Home Assistant. Only the diagnostic sensors above are removed.
+
 ## 1.3.1 — 2026-12-05
 
 - **Live polling never backs off.** Refresh failures during `LIVE`, `CRIT`, or `OVER` no longer widen the poll gap (previously the gap grew to 2 s → 4 s → 8 s → 16 s → 30 s). The next poll stays due on the configured start-to-start live cadence through errors, timeouts, and bad data; only an HTTP 429 rate-limit cooldown pauses polling, which resumes exactly at the server's deadline. Pregame failures still retry quickly (10 s, 20 s, then every 30 s) and all other failures still retry after one minute.
