@@ -79,7 +79,7 @@ class LiveReliabilityTests(unittest.IsolatedAsyncioTestCase):
         ).start()
         with patch.object(module, "async_get_clientsession", return_value=MagicMock()):
             self.c = module.NHLDataUpdateCoordinator(
-                self.hass, "MTL", "Canadiens", timedelta(seconds=2)
+                self.hass, "MTL", timedelta(seconds=2)
             )
         self.remove = self.c.async_add_listener(lambda: None)
         self.fire = patch.object(type(self.hass.bus), "async_fire").start()
@@ -209,6 +209,69 @@ class LiveReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.data.state, "LIVE")
         self.assertEqual(self.fired_ids(), [1021])
 
+    async def test_stale_first_response_at_restart_does_not_replay_history(self):
+        self.c._goal_tracking_initialized = False
+        self.c._seen_goal_event_ids.clear()
+        landing, pbp = live_pair()
+        landing["summary"] = {}
+        landing["homeTeam"]["score"] = landing["awayTeam"]["score"] = 0
+        for key in ("homeTeam", "awayTeam"):
+            pbp[key] = LANDING[key]
+
+        async def fetch(path, **kwargs):
+            if path.endswith("landing"):
+                return landing
+            await asyncio.sleep(0.01)
+            return pbp
+
+        self.c.api.fetch.side_effect = fetch
+        await self.c.async_refresh()
+        self.assertEqual(self.fired_ids(), [])
+        self.assertEqual(len(self.c._seen_goal_event_ids), len(GOALS))
+
+    async def test_missing_winner_stays_fast_after_final_and_pbp_timeout(self):
+        landing, pbp = live_pair("FINAL", "FINAL")
+        landing["summary"] = {}
+        self.serve(landing, None)
+        await self.c.async_start()
+        await self.c.async_refresh()
+        self.assertEqual(self.c._next_update_utc, NOW + timedelta(seconds=2))
+        self.clock.return_value += timedelta(seconds=2)
+        self.serve(landing, pbp)
+        await self.c.async_refresh()
+        self.assertEqual(self.fired_ids(), [1021])
+        self.assertEqual(self.c.effective_polling_delta, timedelta(seconds=30))
+
+    async def test_unresolved_final_returns_to_postgame_cadence_after_one_minute(self):
+        landing, _ = live_pair("FINAL")
+        self.serve(landing, None)
+        await self.c.async_refresh()
+        self.clock.return_value += timedelta(minutes=1)
+        self.assertEqual(self.c.effective_polling_delta, timedelta(seconds=30))
+
+    async def test_pregame_at_scheduled_start_uses_live_cadence(self):
+        self.c._tracked_game_state = "PRE"
+        self.c._tracked_game_start = NOW
+        self.clock.return_value = NOW - timedelta(seconds=3)
+        self.assertEqual(self.c.effective_polling_delta, timedelta(seconds=3))
+        self.clock.return_value = NOW
+        self.assertEqual(self.c.effective_polling_delta, timedelta(seconds=2))
+
+    async def test_failed_manual_schedule_lookup_cannot_accelerate_live_requests(self):
+        self.serve(*live_pair(), schedule=None)
+        await self.c.async_manual_refresh()
+        self.clock.return_value += timedelta(minutes=2)
+        self.assertEqual(self.c.effective_polling_delta, timedelta(seconds=2))
+
+    async def test_partial_pbp_survives_landing_outage_in_either_order(self):
+        landing, pbp = live_pair()
+        self.c._last_game_landing = landing
+        self.serve(None, pbp)
+        await self.c.async_refresh()
+        self.assertTrue(self.c.last_update_success)
+        self.assertEqual(self.fired_ids(), [1021])
+        self.assertEqual(self.c.data.attrs["goal_event_id"], 1021)
+
     async def test_live_poll_deadline_includes_time_spent_fetching(self):
         landing, pbp = live_pair()
 
@@ -288,12 +351,14 @@ class LiveReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.serve(landing, None)
         result = await self.c._async_build_sensor_data(NOW)
         self.assertFalse(result.attrs["goal_feed_available"])
-        self.assertEqual(self.c._next_pbp_lookup, NOW + timedelta(seconds=2))
+        self.serve(*live_pair())
+        await self.c.async_refresh()
+        self.assertEqual(self.fired_ids(), [1021])
 
     async def test_pbp_behind_scoreboard_is_not_an_error_and_retries_fast(self):
         self.serve(*live_pair("LIVE", "PRE"))
         await self.c._async_build_sensor_data(NOW)
-        self.assertEqual(self.c._next_pbp_lookup, NOW + timedelta(seconds=2))
+        self.assertEqual(self.c.effective_polling_delta, timedelta(seconds=2))
         self.assertNotIn(PBP_PATH, self.c.api.errors)
 
     async def test_incomplete_goal_play_is_skipped_then_announced(self):
@@ -361,15 +426,16 @@ class LiveReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c._next_update_utc, NOW + timedelta(seconds=3.5))
         self.assertEqual(self.c.effective_polling_delta, timedelta(seconds=2))
 
-    async def test_pregame_failures_still_back_off_and_cap(self):
+    async def test_pregame_failures_keep_the_pregame_cadence(self):
         self.c._tracked_game_state = "PRE"
+        self.c._tracked_game_start = NOW + timedelta(minutes=10)
         self.c._next_schedule_lookup = NOW + timedelta(minutes=5)
         self.serve(None, None)
         delays = []
         for _ in range(5):
             await self.c.async_refresh()
             delays.append(self.c.effective_polling_delta.total_seconds())
-        self.assertEqual(delays, [10, 20, 30, 30, 30])
+        self.assertEqual(delays, [10] * 5)
 
     async def test_non_live_failures_still_retry_after_one_minute(self):
         self.c._tracked_game_state = "FUT"
@@ -473,6 +539,46 @@ class LiveReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fired_ids(), [1021])
         self.assertFalse(result.attrs["goal_feed_available"])
 
+    async def test_duplicate_goal_rows_count_once_during_final_reconciliation(self):
+        landing, pbp = live_pair("FINAL", "FINAL")
+        pbp["plays"].append(copy.deepcopy(pbp["plays"][-1]))
+        landing["summary"] = {"scoring": [summary_period()]}
+        self.serve(landing, pbp)
+        await self.c.async_refresh()
+        self.assertEqual(self.fired_ids(), [1021])
+        self.assertTrue(self.c._final_pbp_received)
+        self.assertEqual(self.fire.call_args.args[1]["goal_source"], "play-by-play")
+
+    async def test_summary_and_play_publish_the_same_player_fields(self):
+        landing, pbp = live_pair()
+        period = summary_period()
+        goal = period["goals"][0]
+        goal["assists"].append(
+            {
+                "firstName": {"default": "Second"},
+                "lastName": {"default": "Assist"},
+                "assistsToDate": 3,
+                "sweaterNumber": 42,
+            }
+        )
+        landing["summary"] = {"scoring": [period]}
+        self.serve(landing, None)
+        await self.c.async_refresh()
+        summary = self.fire.call_args.args[1]
+        self.assertEqual(summary["assist2_player_name"], "Second Assist")
+        self.assertEqual(summary["assist2_player_total"], 3)
+        self.assertEqual(summary["assist2_player_number"], 42)
+        self.c._seen_goal_event_ids.discard("1021")
+        self.serve(landing, pbp)
+        await self.c.async_refresh()
+        play = self.fire.call_args.args[1]
+        self.assertEqual(play["goal_source"], "play-by-play")
+        self.assertEqual(play.keys(), summary.keys())
+        for role in ("scoring", "assist1", "assist2"):
+            for field in ("name", "total", "number"):
+                key = f"{role}_player_{field}"
+                self.assertEqual(play[key], self.c.data.attrs[key])
+
     async def test_summary_goals_at_midgame_join_are_baselined(self):
         landing, pbp = live_pair(goals=6)
         landing["summary"] = {"scoring": [summary_period()]}
@@ -519,3 +625,37 @@ class LiveReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.fire.reset_mock()
         await self.c._async_build_sensor_data(NOW)
         self.assertEqual(self.fire.call_args.args[1]["time_remaining"], "00:00")
+
+    async def test_live_pbp_is_never_skipped_on_early_timer_wakeup(self):
+        landing, pbp = live_pair()
+        self.serve(landing, None)
+        await self.c.async_refresh()
+        self.c.api.fetch.reset_mock()
+        self.clock.return_value += timedelta(seconds=1.95)
+        self.serve(landing, pbp)
+        await self.c._async_build_sensor_data(NOW)
+        paths = [call.args[0] for call in self.c.api.fetch.call_args_list]
+        self.assertIn(PBP_PATH, paths)
+        self.assertEqual(self.fired_ids(), [GOALS[-1]["eventId"]])
+
+    async def test_early_pbp_without_scoreboard_uses_cached_landing_to_fire_goal(self):
+        landing, pbp = live_pair()
+        self.c._last_game_landing = copy.deepcopy(landing)
+        release, fired = asyncio.Event(), asyncio.Event()
+        self.fire.side_effect = lambda *_: fired.set()
+
+        async def fetch(path, **kwargs):
+            if path.endswith("landing"):
+                await release.wait()
+                return landing
+            return pbp
+
+        self.c.api.fetch.side_effect = fetch
+        task = asyncio.create_task(self.c.async_refresh())
+        try:
+            await asyncio.wait_for(fired.wait(), 1)
+            self.assertFalse(task.done())
+        finally:
+            release.set()
+            await task
+        self.assertEqual(self.fired_ids(), [GOALS[-1]["eventId"]])

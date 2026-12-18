@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import re
-
 from homeassistant.const import Platform
 
 DOMAIN = "nhl_api"
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BUTTON]
 
 CONF_ABBREV = "team_abbrev"
@@ -56,5 +54,3 @@ API_BASE = "https://api-web.nhle.com/v1"
 API_TIMEOUT_SECONDS = 8
 # Live polls retry on the next cycle instead of waiting out a slow request.
 LIVE_API_TIMEOUT_SECONDS = 4
-
-TEAM_ABBREV_RE = re.compile(r"^[A-Z]{2,4}$")

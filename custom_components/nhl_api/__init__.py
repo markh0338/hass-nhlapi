@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from homeassistant.const import CONF_NAME, CONF_SCAN_INTERVAL
+from homeassistant.const import CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant
 
 from .const import (
     CONF_ABBREV,
     CONF_POSTGAME_MINUTES,
-    DEFAULT_NAME,
     DEFAULT_POSTGAME_MINUTES,
     DEFAULT_SCAN_INTERVAL_SECONDS,
     PLATFORMS,
@@ -25,7 +24,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: NHLConfigEntry) -> bool:
     coordinator = NHLDataUpdateCoordinator(
         hass,
         normalize_team_abbrev(entry.data[CONF_ABBREV]),
-        str(settings.get(CONF_NAME) or DEFAULT_NAME),
         timedelta(
             seconds=int(settings.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL_SECONDS))
         ),

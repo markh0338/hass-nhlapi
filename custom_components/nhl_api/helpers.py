@@ -52,12 +52,6 @@ def elapsed_seconds(value: Any) -> int:
         return 0
 
 
-def chronological_order(period_number: Any, time_in_period: Any) -> tuple[int, int]:
-    """Order goals from different feeds by period and elapsed time."""
-    number = period_number if isinstance(period_number, int) else 0
-    return number, elapsed_seconds(time_in_period)
-
-
 def period_length_seconds(period_type: Any, game_type: Any) -> int:
     """Return the scheduled period length; playoff overtime is a full period."""
     if period_type == "OT" and game_type != 3:
@@ -121,7 +115,9 @@ def localized_name(value: Any) -> str:
     return str(value or "")
 
 
-def goal_strength(play: dict[str, Any], landing: dict[str, Any]) -> str:
+def goal_strength(
+    play: dict[str, Any], landing: dict[str, Any], *, owner: int | None = None
+) -> str:
     """Normalize summary strength, falling back only to unambiguous manpower."""
     if play.get("periodDescriptor", {}).get("periodType") == "SO":
         return "SO"
@@ -138,16 +134,16 @@ def goal_strength(play: dict[str, Any], landing: dict[str, Any]) -> str:
             if goal.get("eventId") == play.get("eventId"):
                 if strength := mapping.get(str(goal.get("strength", "")).lower()):
                     return strength
-    if strength := mapping.get(
-        str(play.get("details", {}).get("strength", "")).lower()
-    ):
+    details = play.get("details", play)
+    if strength := mapping.get(str(details.get("strength", "")).lower()):
         return strength
     code = str(play.get("situationCode", ""))
     # With a goalie pulled, skater counts alone cannot establish penalty strength.
     if len(code) != 4 or not code.isdigit() or code[0] != "1" or code[3] != "1":
         return ""
     away, home = int(code[1]), int(code[2])
-    owner = play["details"].get("eventOwnerTeamId")
+    if owner is None:
+        owner = details.get("eventOwnerTeamId")
     if owner == landing["awayTeam"]["id"]:
         advantage = away - home
     elif owner == landing["homeTeam"]["id"]:

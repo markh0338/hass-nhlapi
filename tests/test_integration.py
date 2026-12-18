@@ -94,13 +94,38 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.hass.services.async_call(
             "button", "press", {"entity_id": button_id}, blocking=True
         )
-        self.assertEqual(entry.runtime_data._manual_refresh_count, 1)
         coordinator = entry.runtime_data
         self.assertIsNotNone(coordinator._schedule_unsub)
         self.assertTrue(await self.hass.config_entries.async_unload(entry.entry_id))
         self.assertIsNone(coordinator._schedule_unsub)
         self.assertTrue(coordinator._shutdown_requested)
         self.assertEqual(len(coordinator._refresh_tasks), 0)
+
+    async def test_goal_reaches_home_assistant_bus_once_across_refreshes(self):
+        entry = await self.create_entry()
+        events = []
+        remove = self.hass.bus.async_listen("nhl_goal", events.append)
+        self.addCleanup(remove)
+        fixtures = ROOT / "tests/fixtures"
+        landing = json.loads((fixtures / "landing.json").read_text())
+        pbp = json.loads((fixtures / "pbp.json").read_text())
+        landing["gameState"] = pbp["gameState"] = "LIVE"
+        landing["id"] = pbp["id"] = self.future["id"]
+        landing["summary"] = {}
+        pbp["plays"] = pbp["plays"][:1]
+
+        async def fetch(path, **kwargs):
+            if "schedule" in path:
+                return {"games": [landing]}
+            return landing if path.endswith("landing") else pbp
+
+        self.fetch.side_effect = fetch
+        await entry.runtime_data.async_manual_refresh()
+        await entry.runtime_data.async_refresh()
+        await self.hass.async_block_till_done()
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].data["team_abbrev"], "MTL")
+        self.assertEqual(events[0].data["event_id"], pbp["plays"][0]["eventId"])
 
     async def test_options_reload_preserves_entity_ids_and_legacy_entry_data(self):
         entry = await self.create_entry()
@@ -197,18 +222,14 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("name", data)
         self.assertNotIn("entry_id", data)
 
-    async def test_last_attempt_diagnostic_publishes_each_changed_value(self):
+    async def test_diagnostic_publishes_only_changed_values(self):
         entry = await self.create_entry()
         description = next(
-            d for d in sensor.DIAGNOSTIC_SENSORS if d.key == "last_attempt"
+            d for d in sensor.DIAGNOSTIC_SENSORS if d.key == "api_last_success"
         )
-        entity = sensor.NHLDiagnosticSensor(
-            entry.runtime_data, entry, "MTL", description
-        )
-        self.assertFalse(entity.entity_registry_enabled_default)
-        entity._last_published_main_state = entry.runtime_data.data.state
+        entity = sensor.NHLDiagnosticSensor(entry, description)
         entity._last_published_value = datetime(2026, 9, 29, tzinfo=UTC)
-        entry.runtime_data.api.last_attempt = datetime(2026, 9, 29, 0, 0, 2, tzinfo=UTC)
+        entry.runtime_data.api.last_success = datetime(2026, 9, 29, 0, 0, 2, tzinfo=UTC)
         with patch.object(entity, "async_write_ha_state") as write:
             entity._handle_coordinator_update()
             write.assert_called_once()

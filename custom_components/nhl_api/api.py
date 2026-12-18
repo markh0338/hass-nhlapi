@@ -173,7 +173,6 @@ class NHLApiClient:
     def __init__(self, session: ClientSession, cooldown: RateLimit) -> None:
         self.session = session
         self.cooldown = cooldown
-        self.last_attempt: datetime | None = None
         self.last_success: datetime | None = None
         self.error_count = 0
         self.timeout_count = 0
@@ -232,7 +231,6 @@ class NHLApiClient:
             # Another team's request may have just imposed a cooldown.
             if self.cooldown.active():
                 return None
-            self.last_attempt = dt_util.utcnow()
             unreachable = False
             try:
                 async with self.session.get(
